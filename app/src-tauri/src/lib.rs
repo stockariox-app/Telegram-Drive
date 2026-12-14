@@ -69,6 +69,8 @@ pub(crate) mod atomic_fs;
 pub mod bandwidth;
 pub mod commands;
 mod native_scope;
+#[cfg(all(windows, desktop))]
+mod v01_host;
 pub mod error_codes;
 mod external_files;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]

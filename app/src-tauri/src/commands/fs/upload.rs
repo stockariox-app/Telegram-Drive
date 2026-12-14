@@ -211,6 +211,13 @@ pub async fn cmd_upload_file(
     .await
 }
 
+fn v01_active() -> bool {
+    #[cfg(all(windows, desktop))]
+    { crate::v01_host::active() }
+    #[cfg(not(all(windows, desktop)))]
+    { false }
+}
+
 pub(crate) struct UploadOptions {
     pub dedup_mode: Option<String>,
     pub folder_id: Option<i64>,
@@ -407,7 +414,7 @@ pub(super) async fn cmd_upload_file_inner(
     emit_upload_event(&app_handle, &tid, 0, 0, size);
 
     // A large upload continues an earlier attempt for the same unchanged file.
-    let resumable = if size > RESUMABLE_FROM_BYTES {
+    let resumable = if size > RESUMABLE_FROM_BYTES && !v01_active() {
         Some(ResumableUpload::new(
             &transfer_account,
             session_key(folder_id, source_path, "plain"),
@@ -451,6 +458,8 @@ pub(super) async fn cmd_upload_file_inner(
             return Err("Source file size changed before the upload started".to_string());
         }
         ready().await?;
+        #[cfg(all(windows, desktop))]
+        crate::v01_host::before_send(&app_handle, folder_id, size, &peer, false).await?;
         let (uploaded_file, resumed) = match send_upload_stream(
             &client,
             resumable.as_ref(),
@@ -470,7 +479,7 @@ pub(super) async fn cmd_upload_file_inner(
         .await?
         {
             SentParts::Done { file, resumed } => (file, resumed),
-            SentParts::Restart if !restarted => {
+            SentParts::Restart if !restarted && !v01_active() => {
                 restarted = true;
                 continue;
             }
@@ -495,6 +504,9 @@ pub(super) async fn cmd_upload_file_inner(
         let mut last_err = String::new();
         for attempt in 0..=max_retries {
             ready().await?;
+            #[cfg(desktop)]
+            #[cfg(windows)]
+            crate::v01_host::before_send(&app_handle, folder_id, size, &peer, true).await?;
             #[cfg(desktop)]
             let publication = if let Some(video) = video_metadata.as_ref() {
                 crate::desktop_video_upload::publish(
@@ -523,6 +535,7 @@ pub(super) async fn cmd_upload_file_inner(
                 .await
                 .map_err(map_error);
             match publication {
+                Err(_) if v01_active() => return Err("V01 uncertain".into()),
                 Ok(sent) => {
                     let posted_id = sent.id();
                     crate::file_inventory::changed(&transfer_account, folder_id, &[])?;

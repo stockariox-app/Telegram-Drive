@@ -317,6 +317,16 @@ async fn cmd_download_file_owned(
         .next()
         .ok_or_else(|| "Message not found".to_string())?;
     #[cfg(desktop)]
+    #[cfg(windows)]
+    if crate::v01_host::active() {
+        if crate::multipart::kind(&msg) != crate::multipart::Kind::Ordinary || msg.id() != message_id {
+            return Err("V01 blocked".into());
+        }
+        let Some(grammers_client::types::Media::Document(doc)) = msg.media()
+            else { return Err("V01 blocked".into()) };
+        crate::v01_host::exact_download(folder_id, message_id, doc.id(), doc.size() as u64)?;
+    }
+    #[cfg(desktop)]
     if crate::multipart::kind(&msg) == crate::multipart::Kind::Manifest {
         let scope = crate::multipart::Scope {
             account: &transfer_account,
