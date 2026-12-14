@@ -27,3 +27,9 @@ python eva_local.py prueba una cola en memoria con firma HMAC efímera, vencimie
 ## Reversión y límites
 
 Desmontar T con Mount.ps1 -Unmount, retirar el registro MCP y conservar jumaDrive. No borrar canales, muestras ni diarios. Los scripts no actualizan el instalador. No desplegar en main. Sigue pendiente confirmar cambio de cuenta real, renovación de token, apagado y reinicio, desconexión de Telegram y disco lleno sin afectar la operación habitual. El alias del piloto no sustituye una identidad de Telegram verificada.
+
+## 14 de diciembre de 2026 · Consulta local y primer lote
+
+[Drive Live](DRIVE-LIVE.md) recoge la conexión al catálogo y sus límites. En A se probó el registro adicional de lectura usando el comando y los argumentos guardados. El montaje reconoce 13 de las 13 carpetas previstas. El lote incluye 47 videos de Descargas con 69.624.270.848 B físicos inventariados, 34 con comprobaciones iniciales conformes y 13 en revisión. C libre al consultar el lote 25.345.490.944 B. La alternativa de dos objetos con V01 y un multipartes sumaría 4.983.492.608 B de asignación si se autorizase posteriormente el retiro tras verificación. Alternativa de cuatro ordinarios por 4.871.114.752 B. No sumar ambas. Sin transferencias ni retiros.
+
+En el registro actual td_live_scope respondió verified_build_required. El descubrimiento privado 6caea42 y la cuota anticipada 62240e3 necesitan comprobación nativa en B. La prueba local de ocho casos pasó en A, incluida denegación de la consulta nativa con entrada redirigida. El registro de lectura no habilita escritura, restauración ni acceso desde otra laptop. No se ha reemplazado el ejecutable en A.

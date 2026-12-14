@@ -67,3 +67,5 @@ local.properties
 *_DEV_NOTES.md
 
 /review/
+
+/tools/drive-local/reviewed-image.sha256

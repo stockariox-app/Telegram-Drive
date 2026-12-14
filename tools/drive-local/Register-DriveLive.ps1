@@ -1,6 +1,9 @@
 # Run in the reviewed checkout. Add a separate, read-only profile entry only.
 param([Parameter(Mandatory)][ValidateSet('sender','reader')][string]$Role)
 $ErrorActionPreference='Stop'
+if($HOME -notmatch '^C:\\' -or ($env:CODEX_HOME -and $env:CODEX_HOME -notmatch '^C:\\')){
+    throw 'Fixed system profile required'
+}
 $role=$Role.ToLowerInvariant()
 $rev='6caea421a8a8290e2638eec462a265a592be8e1f'
 $name='td-drive-live'
@@ -24,6 +27,14 @@ Assert-DriveLivePath $dest
 $files=@('drive_live.py','drive_live_e2e.py','live_catalog.py','native_link.py','videos_stdio.py',
          'video_batch.py','v01_preflight.py','VIDEOS-01.schema.json','folders.txt')
 foreach($item in (Get-ChildItem -LiteralPath $dest -Force)){
+    if($item.Name -ceq 'reviewed-image.sha256'){
+        Assert-DriveLivePath $item.FullName
+        if($item.PSIsContainer -or $item.Length -notin 64,65,66 -or
+           [IO.File]::ReadAllText($item.FullName).Trim() -cnotmatch '^[a-f0-9]{64}$'){
+            throw 'Invalid release pin'
+        }
+        continue
+    }
     if($item.Name -cnotin $files){throw 'Unexpected file in release directory'}
 }
 foreach($file in $files){
