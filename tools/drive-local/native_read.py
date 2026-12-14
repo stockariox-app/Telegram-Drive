@@ -126,6 +126,7 @@ class Scope:
         try:
             self._live()
             reply = self._engine.inspect(request, window)
+            self.authorize()
             if (type(reply) is not Evidence or type(reply.probe) is not Probe
                     or type(reply.probe.binding) is not Binding
                     or type(reply.probe.binding.generation) is not int
