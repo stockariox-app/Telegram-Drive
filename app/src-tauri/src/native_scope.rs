@@ -5,7 +5,7 @@ use grammers_client::{types::Peer, Client};
 use grammers_tl_types as tl;
 use serde::Serialize;
 use std::{
-    sync::atomic::{AtomicBool, Ordering},
+    sync::OnceLock,
     time::{Duration, Instant},
 };
 
@@ -45,8 +45,8 @@ pub(crate) struct Policy {
     channel: i64,
     binding: Binding,
     expires: Instant,
-    revoked: AtomicBool,
-    used: AtomicBool,
+    revoked: tokio::sync::watch::Sender<bool>,
+    deadline: OnceLock<Instant>,
 }
 
 impl Policy {
@@ -63,18 +63,23 @@ impl Policy {
         Ok(Self {
             account: account.clone(), channel, binding,
             expires: Instant::now() + Duration::from_secs(60),
-            revoked: AtomicBool::new(false),
-            used: AtomicBool::new(false),
+            revoked: tokio::sync::watch::channel(false).0,
+            deadline: OnceLock::new(),
         })
     }
 
     pub(crate) fn revoke(&self) {
-        self.revoked.store(true, Ordering::Release);
+        self.revoked.send_replace(true);
     }
 
     fn current(&self) -> Result<(), ()> {
+        self.check_window()?;
         self.account.validate().map_err(|_| ())?;
-        if self.revoked.load(Ordering::Acquire) || Instant::now() >= self.expires {
+        self.check_window()
+    }
+
+    fn check_window(&self) -> Result<(), ()> {
+        if *self.revoked.borrow() || Instant::now() >= *self.deadline.get().ok_or(())? {
             return Err(());
         }
         Ok(())
@@ -156,14 +161,19 @@ impl TelegramState {
     pub(crate) async fn inspect_native_scope(
         &self, policy: &Policy, probe: Probe,
     ) -> Result<Evidence, ()> {
-        if policy.used.swap(true, Ordering::AcqRel) || probe.binding != policy.binding
+        let deadline = policy.expires.min(Instant::now() + Duration::from_secs(4));
+        policy.deadline.set(deadline).map_err(|_| ())?;
+        if probe.binding != policy.binding
             || probe.challenge == [0; 32]
         {
             return Err(());
         }
-        tokio::time::timeout(Duration::from_secs(4), async {
+        let mut revoked = policy.revoked.subscribe();
+        policy.current()?;
+        let read = async {
             policy.current()?;
             let client = self.client.lock().await.as_ref().cloned().ok_or(())?;
+            policy.current()?;
             policy.account.validate_client(&client).await.map_err(|_| ())?;
             let hash = match self.peer_cache.read().await.get(&policy.channel) {
                 Some(Peer::Channel(c)) if c.raw.id == policy.channel =>
@@ -178,6 +188,15 @@ impl TelegramState {
                 probe, live_owner_matches: true, exact_channel_matches: true,
                 private_channel: true, full_audience_visible: true, exact_audience_matches: true,
             })
-        }).await.map_err(|_| ())?
+        };
+        // Drop the pending read when revoked. Do not spawn detached RPC tasks.
+        let evidence = tokio::select! {
+            biased;
+            _ = revoked.changed() => return Err(()),
+            _ = tokio::time::sleep_until(deadline.into()) => return Err(()),
+            result = read => result?,
+        };
+        policy.current()?;
+        Ok(evidence)
     }
 }

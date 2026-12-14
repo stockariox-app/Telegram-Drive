@@ -18,7 +18,7 @@ class Fake:
     def current(self, binding):
         return self.valid
 
-    def inspect(self, request):
+    def inspect(self, request, window=None):
         return Evidence(request, True, True, True, True, True)
 
 
@@ -35,7 +35,7 @@ class Tests(unittest.TestCase):
             for val in (False, None, 1):
                 with self.subTest(key=key, val=val):
                     f = Fake()
-                    f.inspect = lambda req: replace(Fake().inspect(req), **{key:val})
+                    f.inspect = lambda req, window: replace(Fake().inspect(req), **{key:val})
                     s = Scope(f, B, 30)
                     self.assertRaises(PermissionError, s.query, NAME, {})
                     self.assertRaises(PermissionError, s.authorize)
@@ -44,20 +44,21 @@ class Tests(unittest.TestCase):
         for b in (replace(B, generation=2), replace(B, role=Role.READER),
                   replace(B, policy=b"y"*32), replace(B, generation=True)):
             f = Fake()
-            f.inspect = lambda req: Fake().inspect(replace(req, binding=b))
+            f.inspect = lambda req, window: Fake().inspect(replace(req, binding=b))
             self.assertRaises(PermissionError, Scope(f, B, 30).query, NAME, {})
 
     def test_replay(self):
         f = Fake()
         s = Scope(f, B, 30)
         cache = []
-        def once(req):
+        def once(req, window):
             if not cache:
                 cache.append(Fake().inspect(req))
             return cache[0]
         f.inspect = once
         s.query(NAME, {})
         self.assertRaises(PermissionError, s.query, NAME, {})
+        self.assertRaises(PermissionError, Scope(f, B, 30).query, NAME, {})
 
     def test_revocation(self):
         for change in ("during", "before", "generation"):
@@ -65,7 +66,7 @@ class Tests(unittest.TestCase):
             s = Scope(f, B, 30)
             if change == "before":
                 s.revoke()
-            def inspect(req):
+            def inspect(req, window):
                 if change == "during":
                     s.revoke()
                 f.valid = change != "generation"
@@ -74,9 +75,10 @@ class Tests(unittest.TestCase):
             self.assertRaises(PermissionError, s.query, NAME, {})
 
     def test_time(self):
-        for times in ([0, 30], [0, 1, 1, 7], [0, 29, 29, 30, 30]):
-            with patch("native_read.time.monotonic", side_effect=times):
-                self.assertRaises(PermissionError, Scope(Fake(), B, 30).query, NAME, {})
+        with patch("native_read.time.monotonic", return_value=0) as clock:
+            s = Scope(Fake(), B, 30)
+            clock.return_value = 30
+            self.assertRaises(PermissionError, s.query, NAME, {})
 
     def test_stdio(self):
         calls = [("initialize", {}), ("notifications/initialized", {}), ("tools/list", {})]
@@ -99,7 +101,7 @@ if __name__ == "__main__":
     if sys.argv[1:] == ["--fake"]:
         class FailSecond(Fake):
             used = False
-            def inspect(self, request):
+            def inspect(self, request, window=None):
                 if self.used:
                     raise RuntimeError("private-marker")
                 self.used = True

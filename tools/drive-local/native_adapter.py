@@ -2,12 +2,12 @@
 from dataclasses import fields
 from typing import Protocol
 
-from native_read import Binding, Evidence, Probe
+from native_read import Binding, Evidence, Probe, Window
 
 
 class TrustedHost(Protocol):
     def current(self, binding: Binding) -> bool: ...
-    def inspect_native_scope(self, request: Probe) -> dict: ...
+    def inspect_native_scope(self, request: Probe, window: Window) -> dict: ...
 
 
 def decode_native(frame: dict, request: Probe) -> Evidence:
@@ -41,5 +41,6 @@ class NativeAdapter:
     def current(self, binding: Binding) -> bool:
         return self._host.current(binding) is True
 
-    def inspect(self, request: Probe) -> Evidence:
-        return decode_native(self._host.inspect_native_scope(request), request)
+    def inspect(self, request: Probe, window: Window) -> Evidence:
+        window.before_io()
+        return decode_native(self._host.inspect_native_scope(request, window), request)

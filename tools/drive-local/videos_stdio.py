@@ -118,7 +118,7 @@ def invalid_constant(_):
     raise ValueError
 
 
-def serve(session, catalog=tools, name="videos-offline"):
+def serve(session, catalog=tools, name="videos-offline", *, publish=None):
     initialized = ready = False
     while line := sys.stdin.buffer.readline(MAX_LINE + 1):
         if len(line) > MAX_LINE:
@@ -163,6 +163,9 @@ def serve(session, catalog=tools, name="videos-offline"):
                 result = {"content": [{"type": "text", "text": json.dumps(data)}]}
             else:
                 raise ValueError
+            if publish is not None and method == "tools/call":
+                publish(json.dumps(dict(response, result=result), allow_nan=False))
+                continue
             response["result"] = result
         except OSError:
             response["error"] = {"code": -32001, "message": "Capacidad no disponible"}

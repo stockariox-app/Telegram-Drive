@@ -2,7 +2,8 @@
 from dataclasses import dataclass
 from enum import Enum
 import secrets
-from threading import Lock
+from threading import Event, Lock, Timer
+from typing import Callable
 import time
 from typing import Protocol
 
@@ -35,8 +36,15 @@ class Evidence:
     exact_audience_matches: bool
 
 
+@dataclass(frozen=True, slots=True, repr=False)
+class Window:
+    cancelled: Event
+    deadline: float
+    before_io: Callable[[], None]
+
+
 class Engine(Protocol):
-    def inspect(self, request: Probe) -> Evidence: ...
+    def inspect(self, request: Probe, window: Window) -> Evidence: ...
     def current(self, binding: Binding) -> bool: ...
 
 
@@ -61,28 +69,63 @@ class Scope:
         self._engine = engine
         self._expires = time.monotonic() + ttl_seconds
         self._lock = Lock()
-        self._revoked = False
+        self._cancelled = Event()
+        self._used = False
+        self._pending = False
 
     def revoke(self):
         with self._lock:
-            self._revoked = True
+            self._cancelled.set()
+
+    def _check_locked(self):
+        if self._cancelled.is_set() or time.monotonic() >= self._expires:
+            self._cancelled.set()
+            raise PermissionError
 
     def authorize(self):
         with self._lock:
-            if self._revoked or time.monotonic() >= self._expires:
-                raise PermissionError
+            self._check_locked()
+
+    def _live(self):
+        self.authorize()
+        if self._engine.current(self._binding) is not True:
+            self.revoke()
+            raise PermissionError
+        # The host check itself may have blocked or triggered revocation.
+        self.authorize()
+
+    def publish(self, line):
+        try:
+            self._live()
+            with self._lock:
+                self._check_locked()
+                if not self._pending:
+                    raise PermissionError
+                self._pending = False
+                print(line, flush=True)
+        except Exception:
+            raise PermissionError from None
+        finally:
+            self.revoke()
 
     def query(self, name, args):
         if name != NAME or type(args) is not dict or args:
             raise ValueError
-        self.authorize()
+        with self._lock:
+            self._check_locked()
+            if self._used:
+                raise PermissionError
+            self._used = True
+            self._expires = min(self._expires, time.monotonic() + 5)
         b = self._binding
         request = Probe(b, secrets.token_bytes(32))
-        deadline = time.monotonic() + 5
+        window = Window(self._cancelled, self._expires, self._live)
+        timer = Timer(max(0, self._expires - time.monotonic()), self.revoke)
+        timer.daemon = True
+        timer.start()
         try:
-            if self._engine.current(b) is not True:
-                raise PermissionError
-            reply = self._engine.inspect(request)
+            self._live()
+            reply = self._engine.inspect(request, window)
             if (type(reply) is not Evidence or type(reply.probe) is not Probe
                     or type(reply.probe.binding) is not Binding
                     or type(reply.probe.binding.generation) is not int
@@ -92,11 +135,17 @@ class Scope:
                         reply.live_owner_matches, reply.exact_channel_matches,
                         reply.private_channel, reply.full_audience_visible,
                         reply.exact_audience_matches))
-                    or self._engine.current(b) is not True or time.monotonic() >= deadline):
+                    ):
                 raise PermissionError
+            self._live()
+            with self._lock:
+                self._check_locked()
+                self._pending = True
         except Exception:
             self.revoke()
             raise PermissionError from None
+        finally:
+            timer.cancel()
         self.authorize()
         return dict(role=b.role.value, policy_matches=True, source="candidate_provider",
                     production_verified=False, can_execute=False, backup_verified=False,
@@ -109,7 +158,7 @@ def serve_bound(scope: Scope):
     if type(scope) is not Scope:
         raise PermissionError
     try:
-        return serve(scope, catalog, "td-native-read-p0")
+        return serve(scope, catalog, "td-native-read-p0", publish=scope.publish)
     finally:
         scope.revoke()
 
