@@ -185,30 +185,140 @@ fn completion(plan: [u8;32], message: i32, document: i64, size: u64, measured: [
     bytes
 }
 
-// Inbound B evidence supplies no target selector. The A publication is read
-// from the app's exclusive local journal, never inferred from the latest post.
+// Supplied only by the local trusted archive. Never derive either key or
+// the original plan commitment from the incoming receipt or the new PID.
+pub(crate) struct ArchivePin {
+    pub sender: Endpoint,
+    pub reader: Endpoint,
+    pub plan: [u8;32],
+    pub operation: uuid::Uuid,
+    pub publication: std::num::NonZeroI64,
+    pub size: u64,
+    pub digest: [u8;32],
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum ReceiptState {
+    RemoteOnly,
+    FirstConsumption,
+    AlreadyConfirmed,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Block {
+    Missing,
+    Partial,
+    Conflict,
+    Unreadable,
+}
+
+fn compare(stored: &[u8], expected: &[u8;64]) -> Result<ReceiptState, Block> {
+    if stored.len() < 64 { return Err(Block::Partial); }
+    if stored != expected.as_slice() { return Err(Block::Conflict); }
+    Ok(ReceiptState::AlreadyConfirmed)
+}
+
+fn read_slot(path: &std::path::Path, maximum: usize) -> Result<Vec<u8>, Block> {
+    use std::io::Read;
+    // Reject junctions before testing for a missing leaf. Never follow a
+    // dangling final link and confuse it with an empty slot.
+    let _parents = super::freeze(path.parent().ok_or(Block::Unreadable)?, true)
+        .map_err(|_| Block::Unreadable)?;
+    match path.symlink_metadata() {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(Block::Missing),
+        Err(_) => return Err(Block::Unreadable),
+        Ok(_) => (),
+    }
+    let held = super::freeze(path, false).map_err(|_| Block::Unreadable)?;
+    let mut buf = Vec::new();
+    held.last().ok_or(Block::Unreadable)?.take(maximum as u64 + 1)
+        .read_to_end(&mut buf).map_err(|_| Block::Unreadable)?;
+    if buf.len() > maximum { return Err(Block::Conflict); }
+    Ok(buf)
+}
+
+fn entry(path: &std::path::Path) -> Result<serde_json::Value, Block> {
+    serde_json::from_slice(&read_slot(path, 4096)?).map_err(|e| {
+        if e.is_eof() { Block::Partial } else { Block::Conflict }
+    })
+}
+
+impl ArchivePin {
+    fn observation(&self, root: &std::path::Path) -> Result<(i32,i64),Block> {
+        let row = entry(&root.join("v01-copy.observed"))?;
+        if self.sender.key == self.reader.key || self.sender.device == self.reader.device
+            || self.plan == [0;32] || self.operation.is_nil() || self.size == 0
+            || row["operation"] != self.operation.to_string()
+            || row["plan"] != serde_json::json!(self.plan)
+            || row["publication"].as_i64() != Some(self.publication.get())
+            || row["size"].as_u64() != Some(self.size) { return Err(Block::Conflict); }
+        let id = i32::try_from(row["message"].as_i64().ok_or(Block::Conflict)?)
+            .map_err(|_| Block::Conflict)?;
+        let doc = row["document"].as_i64().ok_or(Block::Conflict)?;
+        if id <= 0 || doc <= 0 { return Err(Block::Conflict); }
+        Ok((id,doc))
+    }
+
+    fn verify(&self, root: &std::path::Path, signature: &[u8;64]) -> Result<(i32,i64),Block> {
+        let (id,doc) = self.observation(root)?;
+        let sealed = entry(&root.join("v01-copy.receipt"))?;
+        if sealed["plan"] != serde_json::json!(self.plan)
+            || sealed["result"]["operation"] != self.operation.to_string()
+            || sealed["result"]["stage"] != "published_only"
+            || sealed["result"]["message"].as_i64() != Some(i64::from(id))
+            || sealed["result"]["document"].as_i64() != Some(doc) { return Err(Block::Conflict); }
+        let sig: Vec<u8> = serde_json::from_value(sealed["signature"].clone())
+            .map_err(|_| Block::Conflict)?;
+        let mut original = b"TD460/published/v1".to_vec();
+        original.extend(self.plan);
+        original.extend(id.to_be_bytes());
+        original.extend(doc.to_be_bytes());
+        check(&self.sender, &original, &sig.try_into().map_err(|_| Block::Conflict)?)
+            .map_err(|_| Block::Conflict)?;
+        check(&self.reader, &completion(self.plan, id, doc, self.size, self.digest), signature)
+            .map_err(|_| Block::Conflict)?;
+        Ok((id,doc))
+    }
+}
+
+// Strictly local. No Approval, Trust, clock renewal, transfer, network or write.
+// A missing consumption is not permission to create one, even with valid signatures.
+pub(crate) fn history(
+    app: &tauri::AppHandle, pin: &ArchivePin, expected: &[u8;64],
+) -> Result<ReceiptState, Block> {
+    let root = app.path().app_local_data_dir().map_err(|_| Block::Unreadable)?;
+    let stored = read_slot(&root.join("v01-reader.consumed"), 64)?;
+    compare(&stored, expected)?;
+    pin.verify(&root, expected)?;
+    Ok(ReceiptState::AlreadyConfirmed)
+}
+
+// The only first consumption path requires live trust, queue and remote checks.
 pub(crate) async fn reconcile(
     app: &tauri::AppHandle, a: &Approval, reader: Option<[u8;64]>,
-) -> Result<(), ()> {
+) -> Result<ReceiptState, ()> {
     use grammers_client::types::{Media, Peer};
-    use std::io::Read;
+    let _exclusive = super::ACCESS.try_write().map_err(|_| ())?;
     let trust = app.try_state::<std::sync::Arc<Trust>>().ok_or(())?;
     if trust.local != Role::Sender || !matches!(&a.job, Job::Copy { .. })
         || !std::sync::Arc::ptr_eq(trust.inner(), a.trust.as_ref().ok_or(())?) { return Err(()); }
     a.current()?;
-    let plan = trust.bind(a)?;
+    let pin = ArchivePin {
+        sender: trust.sender, reader: trust.reader, plan: trust.bind(a)?,
+        operation: a.operation, publication: a.publication_id, size: a.size, digest: a.digest,
+    };
     let root = app.path().app_local_data_dir().map_err(|_| ())?;
-    let held = super::freeze(&root.join("v01-copy.observed"), false)?;
-    let mut bytes = Vec::new();
-    held.last().ok_or(())?.take(4097).read_to_end(&mut bytes).map_err(|_| ())?;
-    if bytes.len() > 4096 { return Err(()); }
-    let row: serde_json::Value = serde_json::from_slice(&bytes).map_err(|_| ())?;
-    if row["operation"] != a.operation.to_string() || row["plan"] != serde_json::json!(plan)
-        || row["publication"].as_i64() != Some(a.publication_id.get())
-        || row["size"].as_u64() != Some(a.size) { return Err(()); }
-    let id = i32::try_from(row["message"].as_i64().ok_or(())?).map_err(|_| ())?;
-    let doc = row["document"].as_i64().ok_or(())?;
-    if id <= 0 || doc <= 0 { return Err(()); }
+    let slot = root.join("v01-reader.consumed");
+    let (id, doc) = if let Some(ref signature) = reader {
+        match read_slot(&slot, 64) {
+            Ok(_) => return history(app, &pin, signature).map_err(|_| ()),
+            Err(Block::Missing) => (),
+            Err(_) => return Err(()),
+        }
+        pin.verify(&root, signature).map_err(|_| ())?
+    } else {
+        pin.observation(&root).map_err(|_| ())?
+    };
     let state = app.state::<crate::commands::TelegramState>();
     a.scope(&state).await?;
     let client = state.client.lock().await.as_ref().cloned().ok_or(())?;
@@ -225,31 +335,32 @@ pub(crate) async fn reconcile(
     { return Err(()); }
     a.current()?;
     if let Some(signature) = reader {
-        let published = super::freeze(&root.join("v01-copy.receipt"), false)?;
-        let mut buf = Vec::new();
-        published.last().ok_or(())?.take(4097).read_to_end(&mut buf).map_err(|_| ())?;
-        if buf.len() > 4096 { return Err(()); }
-        let sealed: serde_json::Value = serde_json::from_slice(&buf).map_err(|_| ())?;
-        if sealed["plan"] != serde_json::json!(plan) || sealed["result"]["stage"] != "published_only"
-            || sealed["result"]["message"].as_i64() != Some(i64::from(id))
-            || sealed["result"]["document"].as_i64() != Some(doc) { return Err(()); }
-        let sig: Vec<u8> = serde_json::from_value(sealed["signature"].clone()).map_err(|_| ())?;
-        let mut original = b"TD460/published/v1".to_vec();
-        original.extend(plan);
-        original.extend(id.to_be_bytes());
-        original.extend(doc.to_be_bytes());
-        check(&trust.sender, &original, &sig.try_into().map_err(|_| ())?)?;
-        check(&trust.reader, &completion(plan, id, doc, a.size, a.digest), &signature)?;
+        if pin.verify(&root, &signature).map_err(|_| ())? != (id,doc) { return Err(()); }
         a.current()?;
-        super::record(&root.join("v01-reader.consumed"), &signature)?;
+        super::record(&slot, &signature)?;
+        history(app, &pin, &signature).map_err(|_| ())?;
+        return Ok(ReceiptState::FirstConsumption);
     }
-    Ok(())
+    Ok(ReceiptState::RemoteOnly)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use ed25519_dalek::{Signer, SigningKey};
+
+    #[test]
+    fn consumption_is_exact_and_does_not_repair_slots() {
+        let sig = [17u8;64];
+        assert_eq!(compare(&sig, &sig), Ok(ReceiptState::AlreadyConfirmed));
+        for n in 0..64 { assert_eq!(compare(&sig[..n], &sig), Err(Block::Partial)); }
+        assert_eq!(compare(&[17;65], &sig), Err(Block::Conflict));
+        for n in 0..64 {
+            let mut changed = sig;
+            changed[n] ^= 1;
+            assert_eq!(compare(&changed, &sig), Err(Block::Conflict));
+        }
+    }
 
     #[test]
     fn completion_cannot_be_rebound() {
