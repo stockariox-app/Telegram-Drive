@@ -392,6 +392,8 @@ impl ProgressReader {
         let file = tokio::fs::File::open(path)
             .await
             .map_err(|e| e.to_string())?;
+        #[cfg(all(windows, desktop))]
+        crate::v01_host::reader_identity(&file)?;
         let size = file.metadata().await.map_err(|e| e.to_string())?.len();
         Ok((
             Self {

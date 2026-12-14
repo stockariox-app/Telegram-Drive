@@ -13,6 +13,8 @@ pub(crate) mod remote_upload;
 pub(crate) mod upload_dedup;
 mod upload_order;
 mod video_preview;
+#[cfg(all(windows, desktop))]
+mod v01_relay;
 
 use crate::commands::{download_destination, TelegramState};
 use crate::crypto::{
@@ -1850,6 +1852,7 @@ impl Driver {
             | "integration_video_metadata"
             | "integration_multipart_surface"
             | "integration_content_upload"
+            | "integration_v01_relay"
             | "integration_remote_url"
             | "integration_enqueue_url"
             | "integration_rotate"
@@ -4634,6 +4637,7 @@ impl Driver {
             | "integration_video_metadata"
             | "integration_multipart_surface"
             | "integration_content_upload"
+            | "integration_v01_relay"
             | "integration_remote_url"
             | "integration_enqueue_url"
             | "integration_rotate"
@@ -4678,6 +4682,10 @@ impl Driver {
                     }
                     "integration_multipart_surface" => {
                         on_heap(|| multipart_surfaces::run(app, &request)).await
+                    }
+                    #[cfg(all(windows, desktop))]
+                    "integration_v01_relay" => {
+                        v01_relay::run(&root, &data, &request).await
                     }
                     "integration_content_upload" => {
                         on_heap(|| upload_dedup::run(app, &root, &data, &request)).await

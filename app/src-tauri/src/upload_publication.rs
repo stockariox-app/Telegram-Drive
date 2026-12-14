@@ -211,6 +211,8 @@ pub(crate) async fn send(
                         document_id: document.id(),
                         stored_size: document.size() as u64,
                     };
+                    #[cfg(all(windows, desktop))]
+                    crate::v01_host::observed(&proof);
                     let _ = PUBLICATION_PROOF.try_with(|slot| *slot.borrow_mut() = Some(proof));
                 }
                 sent.id()

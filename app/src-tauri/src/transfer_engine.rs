@@ -1569,7 +1569,7 @@ impl TransferEngine {
                     .await
                 }
                 TransferKind::Download => {
-                    commands::cmd_download_file(
+                    let read = commands::cmd_download_file(
                         DownloadFileRequest {
                             owner_id: job.owner_id.clone(),
                             message_id: job.message_id.unwrap_or_default(),
@@ -1585,8 +1585,12 @@ impl TransferEngine {
                         self.app.state::<Arc<NetworkConfig>>(),
                         self.app.state::<CryptoState>(),
                         self.app.state::<DbConnection>(),
-                    )
-                    .await
+                    );
+                    #[cfg(all(windows, desktop))]
+                    if job.origin.as_deref() == Some(crate::v01_host::ORIGIN) {
+                        return crate::v01_host::supervised(&job, read).await;
+                    }
+                    read.await
                 }
             }
         };
@@ -1666,6 +1670,13 @@ impl TransferEngine {
                     ) {
                         current.error = None;
                     }
+                }
+                #[cfg(all(windows, desktop))]
+                Err(_) if current.origin.as_deref() == Some(crate::v01_host::ORIGIN) => {
+                    current.status = TransferStatus::Failed;
+                    current.retry_at = None;
+                    current.error = Some("V01 requires reconciliation".into());
+                    current.speed_bytes_per_sec = 0;
                 }
                 Err(error) => match deadline {
                     Some(Ok(at)) => apply_rate_limit(&mut current, at),
@@ -2052,6 +2063,18 @@ impl TransferEngine {
             }
         }
         paths
+    }
+
+    #[cfg(all(windows, desktop))]
+    pub(crate) async fn v01_idle(&self) -> Result<bool, String> {
+        let _mutation = self.mutation_lock.lock().await;
+        if !self.jobs.read().await.is_empty() || !self.active.lock().await.is_empty()
+            || !self.pending_commits.lock().await.is_empty() {
+            return Ok(false);
+        }
+        crate::db::with_connection(self.store.connection.clone(), |connection| {
+            Ok(TransferStore::load_all_from(connection)?.is_empty())
+        }).await
     }
 
     pub async fn completed_downloads(&self, owner_id: &str) -> Result<Vec<TransferJob>, String> {

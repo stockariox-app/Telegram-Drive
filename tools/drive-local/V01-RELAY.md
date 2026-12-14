@@ -1,0 +1,22 @@
+# V01 · Relevo autenticado de ensayo
+
+Base 59f185e. Solo ensayo Windows. Sin instalación, sesión Telegram, lectura de videos, cambio de permisos ni apertura de servicios. El dominio de firma de las pruebas es exclusivo de fixtures. Los procesos de prueba no representan dos dispositivos físicos.
+
+## Recibo saneado
+
+El ensayo del paquete de consola en A se ejecutó con dos procesos Python aislados y 317 bytes inventados. A y B generan claves ECDSA P-256 efímeras mediante Windows CNG. El padre fija la clave recibida por la tubería del proceso que creó y coteja el PID. El hijo verifica su padre. Se separan clave, proceso, rol del agente, cuenta y canal ficticios. El proceso B prueba posesión antes de la única publicación de ensayo. A firma la referencia exacta y B firma la medición obtenida al reabrir el resultado nuevo sincronizado. A consume una sola vez el recibo. La segunda recepción y una segunda publicación se rechazan. Sin secretos ni huellas de objetos en la salida. No hay certificación de hardware o de otro PC.
+
+En tools/drive-local ejecutar python -I -B -S v01_fixture_test.py y python -I -B -S v01_relay_test.py. El primer programa ejecuta el mismo paquete de admisión y relevo que incorpora el controlador nativo, sin arrancar Tauri. La segunda suite contiene nueve pruebas de rechazo, incluyendo pérdida de respuesta, reapertura del diario, efecto seguido de revocación, suplantación, colisión, cambio de documento, hash distinto, datos parciales y prueba incompleta. El diario se crea de forma exclusiva, se sincroniza y persiste durante cada ensayo, incluida su reapertura. Los datos temporales de prueba se descartan al final. No hay copia de seguridad real.
+
+## Entrada nativa pendiente de ejecución en B
+
+Solo el controlador native-e2e-driver, dentro del perfil de integración desechable ya marcado, acepta la orden fija {"command":"integration_v01_relay"}. La compilación de prueba debe fijar TD_FIXTURE_PYTHON y TD_FIXTURE_PYTHON_SHA256 a una distribución local aprobada y verificada de Python, sin redirecciones. Declararlas únicamente en el entorno de ese build. El controlador coteja el binario, usa la carpeta del fixture y el AppHandle del perfil aislado, consume una intención exclusiva y solo acepta el resultado saneado previsto. Rechaza una segunda ejecución en la misma raíz. No pasar rutas, scripts, claves ni opciones adicionales a la orden. Incluir los archivos de tools/drive-local en la copia del build.
+
+A no ejecutó Rust. B debe compilar y comprobar la orden en un perfil de integración nuevo. Esta entrada no llama al transporte Telegram de producción. Ejecutar el paquete de consola directamente no prueba la integración del controlador Tauri.
+
+## Candidato de producción, cerrado
+
+- El anfitrión requiere la misma operación, proceso, agente, equipos, desafío y plan. Se propone un límite absoluto de 30 minutos y atestaciones vivas de hasta 60 segundos, con control cada 500 ms durante las esperas y antes de los efectos. La vigencia solo puede proceder del emisor de confianza. No prolongar el límite absoluto ni reactivar una concesión vencida. Una pérdida de vigencia conserva la intención y exige conciliación, aun si el efecto remoto llegó a producirse.
+- A verifica el identificador del descriptor que abre ProgressReader y el digest de los bytes efectivamente consumidos. Guarda la prueba de publicación antes de actualizar el índice. Coteja mensaje y documento exactos, sin inferirlos del último mensaje. Sin prueba, bloquear.
+- B usa run_supervised con origen interno, concesión única en el trabajador y comprobación del objeto solicitado. El indicador de lectura completa solo se fija al terminar iter_download tras sincronización y control del tamaño. Rechazar reanudación, caché, Skipped, salida previa, estado distinto de Completed, resultado distinto de Saved, persistencia pendiente y cola no conciliada en memoria o SQLite. Mantener el descriptor de B hasta registrar la medición independiente. No hay permiso de retirada.
+- Pendientes del entorno real una autoridad de aplicación que autentique ambos equipos y emita la concesión, exclusión frente a productores externos, relevo entre dispositivos con claves fijadas de forma independiente y pruebas nativas de cola, cancelación y persistencia. El ensayo no aporta claves ni habilita esas rutas. No se activa run de producción ni se confiere autoridad al desafío, al proceso de consola o a una cuenta Telegram por sí solos.

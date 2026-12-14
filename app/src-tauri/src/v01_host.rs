@@ -1,6 +1,6 @@
 //! Windows only. No public command, argument-based activation or session import.
 use crate::{
-    commands::{download_destination::{DownloadCollisionPolicy, DownloadOutcome, DownloadPublication},
+    commands::{download_destination::{DownloadCollisionPolicy, DownloadOutcome},
                fs as engine, TelegramState},
     native_scope::{Binding, Policy, Probe, Role},
     workspace::AccountGuard,
@@ -34,15 +34,19 @@ pub(crate) struct Approval {
     pub other_device: [u8; 32],
     pub python: PathBuf,
     pub python_sha256: [u8; 32],
-    pub expires: Instant,
+    pub expires: Instant, // non-renewable hard stop
+    pub operation: uuid::Uuid,
+    pub agent: [u8; 32],
+    pub process_id: u32,
+    pub challenge: [u8; 32],
     // Live host callback: authenticate the exact plan and other device, recheck
     // authorization, private audience agreement, budget and available space.
     // No issuer is installed in the production app.
-    pub lease: fn(&Approval) -> Result<(u64, u64), ()>,
+    pub lease: fn(&Approval) -> Result<(u64, u64, Instant), ()>,
 }
 
 impl Approval {
-    fn current(&self) -> Result<(u64, u64), ()> {
+    fn current(&self) -> Result<(u64, u64, Instant), ()> {
         let role = match &self.job {
             Job::Copy { .. } => Role::Sender,
             Job::Restore { message, document, .. } if *message > 0 && *document > 0 => Role::Reader,
@@ -52,16 +56,22 @@ impl Approval {
             || self.channel <= 0 || self.binding.policy == [0; 32] || self.digest == [0; 32]
             || self.local_device == self.other_device || self.local_device == [0; 32]
             || self.other_device == [0; 32] || !(1..=2_000_000_000).contains(&self.size)
+            || self.process_id != std::process::id() || self.agent == [0; 32]
+            || self.operation.is_nil() || self.challenge == [0; 32]
             || self.expires <= Instant::now()
-            || self.expires.saturating_duration_since(Instant::now()) > Duration::from_secs(60)
+            || self.expires.saturating_duration_since(Instant::now()) > Duration::from_secs(1800)
         { return Err(()); }
         self.account.validate().map_err(|_| ())?;
-        let (budget, free) = (self.lease)(self)?;
+        let (budget, free, fresh) = (self.lease)(self)?;
+        let now = Instant::now();
+        if fresh <= now || fresh.saturating_duration_since(now) > Duration::from_secs(60) {
+            return Err(());
+        }
         let reserve = 10_u64 * 1024 * 1024 * 1024;
         if self.expires <= Instant::now() || budget < self.size
             || free < reserve + self.size * if role == Role::Sender { 2 } else { 1 }
         { return Err(()); }
-        Ok((budget, free))
+        Ok((budget, free, fresh.min(self.expires)))
     }
 
     async fn scope(&self, state: &TelegramState) -> Result<(), ()> {
@@ -85,7 +95,7 @@ fn local(path: &Path) -> Result<&str, ()> {
 }
 
 // Hold every ancestor without delete sharing, and the leaf without write sharing.
-fn freeze(path: &Path, directory: bool) -> Result<Vec<File>, ()> {
+pub(crate) fn freeze(path: &Path, directory: bool) -> Result<Vec<File>, ()> {
     local(path)?;
     let mut held = Vec::new();
     for p in path.ancestors().collect::<Vec<_>>().into_iter().rev() {
@@ -100,7 +110,7 @@ fn freeze(path: &Path, directory: bool) -> Result<Vec<File>, ()> {
     Ok(held)
 }
 
-fn fingerprint(f: &File) -> Result<((u32, u64), [u8; 32]), ()> {
+pub(crate) fn fingerprint(f: &File) -> Result<((u32, u64), [u8; 32]), ()> {
     let mut info = std::mem::MaybeUninit::<BY_HANDLE_FILE_INFORMATION>::uninit();
     // SAFETY: live borrowed handle and writable output, read only on success.
     if unsafe { GetFileInformationByHandle(f.as_raw_handle(), info.as_mut_ptr()) } == 0 {
@@ -120,7 +130,7 @@ fn fingerprint(f: &File) -> Result<((u32, u64), [u8; 32]), ()> {
     Ok(((info.dwVolumeSerialNumber, index), hasher.finalize().into()))
 }
 
-fn record(path: &Path, value: &[u8]) -> Result<(), ()> {
+pub(crate) fn record(path: &Path, value: &[u8]) -> Result<(), ()> {
     let mut f = OpenOptions::new().create_new(true).write(true).share_mode(0)
         .custom_flags(0x80000000).open(path).map_err(|_| ())?;
     f.write_all(value).and_then(|_| f.sync_all()).map_err(|_| ())
@@ -135,12 +145,12 @@ async fn child(a: &Approval, profile: &Path) -> Result<(), ()> {
         Job::Copy { .. } => ("copy-v01", 0, 0),
         Job::Restore { message, document, .. } => ("restore-v01", *message, *document),
     };
-    let (budget, free) = a.current()?;
+    let (budget, free, fresh) = a.current()?;
     let nonce = format!("{:032x}", rand::random::<u128>());
     let frame = serde_json::json!({
         "v":1, "reference":"V01", "nonce":nonce, "operation":op,
         "size":a.size, "budget":budget, "free":free, "message":message, "document":document,
-        "remaining_ms":a.expires.saturating_duration_since(Instant::now()).as_millis() as u64,
+        "remaining_ms":fresh.saturating_duration_since(Instant::now()).as_millis() as u64,
         "ready":true, "counterpart":true
     });
     let mut proc = tokio::process::Command::new(&a.python)
@@ -163,26 +173,103 @@ struct Gate {
     plan: Arc<Approval>,
     stream: AtomicBool,
     publication: AtomicBool,
+    remote_complete: AtomicBool,
+    observed: PathBuf,
+    proved: std::sync::OnceLock<(i32, i64)>,
 }
 
 tokio::task_local! { static ACTIVE: Arc<Gate>; }
+
+pub(crate) const ORIGIN: &str = "v01-supervised-reader";
+static READER: std::sync::OnceLock<std::sync::Weak<Gate>> = std::sync::OnceLock::new();
+
+// The queue worker runs in another task. Propagate the exact in-memory gate once.
+// An orphan, changed target or second claim has no authority to access Telegram.
+pub(crate) async fn supervised(
+    job: &crate::transfer_engine::TransferJob,
+    read: impl std::future::Future<Output = Result<String, String>>,
+) -> Result<String, String> {
+    let gate = READER.get().and_then(|weak| weak.upgrade()).ok_or("V01 detached")?;
+    let a = &gate.plan;
+    let Job::Restore { root, message, .. } = &a.job else { return Err("V01 role".into()) };
+    let path = root.join("V01-once").join("content.bin");
+    if job.id != a.operation.to_string() || job.owner_id != Some(a.owner.to_string())
+        || job.message_id != Some(*message) || job.folder_id != Some(a.channel)
+        || job.total_bytes != a.size || job.save_path.as_deref() != path.to_str()
+        || job.collision_policy != DownloadCollisionPolicy::Skip
+        || gate.stream.swap(true, Ordering::AcqRel) || a.current().is_err()
+    { return Err("V01 blocked".into()); }
+    let check = gate.clone();
+    let monitor = async move {
+        loop {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            if check.plan.current().is_err() { break; }
+        }
+    };
+    tokio::select! {
+        biased;
+        _ = monitor => Err("V01 withdrawn".into()),
+        value = ACTIVE.scope(gate, read) => value,
+    }
+}
+
+pub(crate) fn reader_identity(file: &tokio::fs::File) -> Result<(), String> {
+    let Ok(gate) = ACTIVE.try_with(Arc::clone) else { return Ok(()) };
+    let Job::Copy { ntfs, .. } = &gate.plan.job else { return Err("V01 role".into()) };
+    let mut info = std::mem::MaybeUninit::<BY_HANDLE_FILE_INFORMATION>::uninit();
+    // SAFETY: file is borrowed across the call and the output is read only on success.
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), info.as_mut_ptr()) } == 0 {
+        return Err("V01 unknown source".into());
+    }
+    let info = unsafe { info.assume_init() };
+    let index = ((info.nFileIndexHigh as u64) << 32) | info.nFileIndexLow as u64;
+    if info.nNumberOfLinks != 1 || (info.dwVolumeSerialNumber, index) != *ntfs {
+        return Err("V01 source changed".into());
+    }
+    Ok(())
+}
+
+pub(crate) fn stream_digest(digest: Option<&str>) -> Result<(), String> {
+    let Ok(gate) = ACTIVE.try_with(Arc::clone) else { return Ok(()) };
+    let expected: String = gate.plan.digest.iter().map(|b| format!("{b:02x}")).collect();
+    if digest != Some(expected.as_str()) { return Err("V01 digest changed".into()); }
+    Ok(())
+}
+
+pub(crate) fn observed(proof: &crate::upload_publication::PublicationProof) {
+    let Ok(gate) = ACTIVE.try_with(Arc::clone) else { return };
+    // Evidence of a possible effect must survive revocation or a subsequent index error.
+    let data = serde_json::json!({"operation":gate.plan.operation.to_string(),
+        "message":proof.message_id,"document":proof.document_id,"size":proof.stored_size});
+    if record(&gate.observed, data.to_string().as_bytes()).is_ok()
+        && proof.stored_size == gate.plan.size && proof.message_id > 0 && proof.document_id > 0 {
+        let _ = gate.proved.set((proof.message_id, proof.document_id));
+    }
+}
 
 pub(crate) fn active() -> bool { ACTIVE.try_with(|_| ()).is_ok() }
 
 async fn clean_destination(app: &tauri::AppHandle, a: &Approval) -> Result<(), ()> {
     let state = app.state::<TelegramState>();
     a.scope(&state).await?;
-    let jobs = crate::transfer_engine::cmd_transfer_list(app.state()).await.map_err(|_| ())?;
-    if !jobs.is_empty() { return Err(()); }
+    let queue = app.state::<Arc<crate::transfer_engine::TransferEngine>>();
+    if !queue.v01_idle().await.map_err(|_| ())? { return Err(()); }
     let client = state.client.lock().await.as_ref().cloned().ok_or(())?;
     let peer = state.peer_cache.read().await.get(&a.channel).cloned().ok_or(())?;
     if !matches!(&peer, Peer::Channel(c) if c.raw.id == a.channel) { return Err(()); }
     a.current()?;
     let mut history = client.iter_messages(&peer).limit(1);
-    let latest = history.next().await.map_err(|_| ())?;
+    let latest = match &a.job {
+        Job::Copy { .. } => history.next().await.map_err(|_| ())?,
+        Job::Restore { message, .. } => {
+            let mut found = client.get_messages_by_id(&peer, &[*message]).await.map_err(|_| ())?;
+            if found.len() != 1 { return Err(()); }
+            found.pop().flatten()
+        }
+    };
     match (&a.job, latest) {
         (Job::Copy { .. }, None) => (),
-        (Job::Restore { message, document, .. }, Some(m)) if m.id() == *message
+        (Job::Restore { message, document, .. }, Some(m)) if m.peer_ref().id == peer.id() && m.id() == *message
             && crate::multipart::kind(&m) == crate::multipart::Kind::Ordinary
             && matches!(m.media(), Some(Media::Document(d))
                 if d.id() == *document && d.size() as u64 == a.size) => (),
@@ -203,6 +290,16 @@ pub(crate) async fn before_send(app: &tauri::AppHandle, folder: Option<i64>,
         || once.swap(true, Ordering::AcqRel)
         || clean_destination(app, a).await.is_err()
     { return Err("V01 blocked".into()); }
+    Ok(())
+}
+
+// This hook runs only at the end of the ordinary iter_download stream after
+// flush, sync and size validation. No local export or mock reaches this point.
+pub(crate) fn remote_complete(tid: &str, bytes: u64) -> Result<(), String> {
+    let Ok(gate) = ACTIVE.try_with(Arc::clone) else { return Ok(()) };
+    if tid != gate.plan.operation.to_string() || bytes != gate.plan.size
+        || gate.plan.current().is_err() || gate.remote_complete.swap(true, Ordering::AcqRel)
+    { return Err("V01 remote proof unavailable".into()); }
     Ok(())
 }
 
@@ -254,12 +351,12 @@ pub(crate) async fn run(app: tauri::AppHandle, approval: Approval) -> Result<(),
     }
     tokio::time::timeout(Duration::from_secs(5), child(&a, &profile)).await.map_err(|_| ())??;
     clean_destination(&app, &a).await?;
-    let tid = uuid::Uuid::new_v4().to_string();
+    let tid = a.operation.to_string();
     let remote = match &a.job {
         Job::Copy { ntfs, .. } => serde_json::json!({"ntfs":ntfs}),
         Job::Restore { message, document, .. } => serde_json::json!({"message":message, "document":document}),
     };
-    let plan = serde_json::json!({"operation":tid, "binding":a.binding, "object":remote,
+    let plan = serde_json::json!({"operation":tid, "binding":a.binding, "object":remote, "challenge":a.challenge, "agent":a.agent, "pid":a.process_id,
         "sha256":a.digest, "size":a.size, "owner":a.owner,"channel":a.channel,
         "device":a.local_device,"other":a.other_device});
     // Persistent singleton per app profile and role. A crash, timeout or partial
@@ -267,9 +364,11 @@ pub(crate) async fn run(app: tauri::AppHandle, approval: Approval) -> Result<(),
     a.current()?;
     record(&intent, plan.to_string().as_bytes())?;
     let gate = Arc::new(Gate { plan: a.clone(), stream: AtomicBool::new(false),
-        publication: AtomicBool::new(false) });
+        observed: profile.join("v01-copy.observed"), proved: std::sync::OnceLock::new(),
+        publication: AtomicBool::new(false), remote_complete: AtomicBool::new(false) });
     let target = local(&path)?.to_owned();
-    let result = ACTIVE.scope(gate, async {
+    let mut locked_output: Option<Vec<File>> = None;
+    let transfer = ACTIVE.scope(gate.clone(), async {
         a.current()?;
         match &a.job {
             Job::Copy { .. } => {
@@ -280,43 +379,84 @@ pub(crate) async fn run(app: tauri::AppHandle, approval: Approval) -> Result<(),
                     Some(a.owner.to_string()), Some("off".into()),
                 )).await.map_err(|_| ())?.parse::<i32>().map_err(|_| ())?;
                 if id <= 0 { return Err(()); }
+                let &(sent, document) = gate.proved.get().ok_or(())?;
+                if id != sent { return Err(()); }
                 let state = app.state::<TelegramState>();
                 let client = state.client.lock().await.as_ref().cloned().ok_or(())?;
                 a.current()?;
                 let peer = state.peer_cache.read().await.get(&a.channel).cloned().ok_or(())?;
                 if !matches!(&peer, Peer::Channel(c) if c.raw.id == a.channel) { return Err(()); }
-                let m = client.iter_messages(&peer).limit(1).next().await.map_err(|_| ())?.ok_or(())?;
+                let mut messages = client.get_messages_by_id(&peer, &[id]).await.map_err(|_| ())?;
+                if messages.len() != 1 { return Err(()); }
+                let m = messages.pop().flatten().ok_or(())?;
+                if m.peer_ref().id != peer.id() { return Err(()); }
                 let Some(Media::Document(d)) = m.media() else { return Err(()) };
-                if m.id() != id || d.size() as u64 != a.size || d.id() <= 0 { return Err(()); }
+                if m.id() != id || d.size() as u64 != a.size || d.id() != document { return Err(()); }
                 Ok(serde_json::json!({"operation":tid,"message":id,"document":d.id(),
                     "stage":"published_only","restored":false}))
             }
             Job::Restore { message, document, .. } => {
                 std::fs::create_dir(path.parent().ok_or(())?).map_err(|_| ())?;
                 let _dir = freeze(path.parent().ok_or(())?, true)?;
-                let req = engine::DownloadFileRequest {
-                    owner_id: Some(a.owner.to_string()), collision_policy: DownloadCollisionPolicy::Skip,
-                    message_id: *message, save_path: target.clone(), folder_id: Some(a.channel),
-                    transfer_id: Some(tid.clone()), prompt_token: None,
+                use crate::transfer_engine::{TransferEngine, TransferDirection,
+                    TransferEnqueueRequest, TransferKind, TransferStatus};
+                let queue = app.state::<Arc<TransferEngine>>();
+                let req = TransferEnqueueRequest {
+                    id: tid.clone(), owner_id: Some(a.owner.to_string()),
+                    direction: TransferDirection::Download, kind: TransferKind::Download,
+                    path: None, url: None, folder_id: Some(a.channel), message_id: Some(*message),
+                    filename: "content.bin".into(), save_path: Some(target.clone()),
+                    collision_policy: DownloadCollisionPolicy::Skip,
+                    protection_mode: None, prompt_token: None, protect_metadata: None,
+                    video_upload_mode: None, video_filename_caption: None, dedup_mode: None,
+                    temp_zip_path: None, total_bytes: Some(a.size), initial_status: None,
+                    origin: Some(ORIGIN.into()), sync_path: None,
                 };
+                let (_stop, stopped) = tokio::sync::watch::channel(false);
                 a.current()?;
-                let response = Box::pin(engine::cmd_download_file(req, app.clone(),
-                    app.state(), app.state(), app.state(), app.state(), app.state()))
-                    .await.map_err(|_| ())?;
-                let saved: DownloadPublication = serde_json::from_str(&response).map_err(|_| ())?;
-                if saved.outcome != DownloadOutcome::Saved || saved.save_path != target { return Err(()); }
+                READER.set(Arc::downgrade(&gate)).map_err(|_| ())?;
+                let job = queue.inner().run_supervised(req, stopped).await.map_err(|_| ())?;
+                if job.status != TransferStatus::Completed || job.persistence_pending
+                    || job.origin.as_deref() != Some(ORIGIN)
+                    || job.owner_id != Some(a.owner.to_string())
+                    || job.download_outcome != Some(DownloadOutcome::Saved)
+                    || job.save_path.as_deref() != Some(target.as_str())
+                    || !queue.v01_idle().await.map_err(|_| ())? { return Err(()); }
+                a.current()?;
                 let output = freeze(&path, false)?;
                 let f = output.last().ok_or(())?;
                 if f.metadata().map_err(|_| ())?.len() != a.size { return Err(()); }
+                let size = f.metadata().map_err(|_| ())?.len();
                 let actual = fingerprint(f)?.1;
+                if !gate.remote_complete.load(Ordering::Acquire) { return Err(()); }
+                if job.id != tid || job.download_outcome != Some(DownloadOutcome::Saved)
+                    || job.message_id != Some(*message) || job.folder_id != Some(a.channel)
+                    || job.save_path.as_deref() != Some(target.as_str())
+                    || job.transferred_bytes != size || job.total_bytes != size
+                { return Err(()); }
                 if actual != a.digest { return Err(()); }
+                clean_destination(&app, &a).await?;
+                locked_output = Some(output);
                 Ok(serde_json::json!({"operation":tid,"message":message,"document":document,
-                    "stage":"reader_digest","sha256":actual,"size":a.size}))
+                    "stage":"reader_digest","sha256":actual,"size":size,"challenge":a.challenge}))
             }
         }
-    }).await?;
+    });
+    // Expiry never releases the durable intent, including after publication.
+    let monitor = async {
+        loop {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            if a.current().is_err() { break; }
+        }
+    };
+    let result = tokio::select! {
+        biased;
+        _ = monitor => return Err(()),
+        value = transfer => value?,
+    };
     a.current()?;
     record(&receipt, result.to_string().as_bytes())?;
+    drop(locked_output);
     drop(held);
     Ok(())
 }

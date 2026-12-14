@@ -457,6 +457,8 @@ async fn cmd_download_file_owned(
             }
             Err(e) => {
                 let err = map_error(&e);
+                #[cfg(all(windows, desktop))]
+                if crate::v01_host::active() { return Err("V01 incomplete".into()); }
                 if chunk_retry_budget > 0 {
                     chunk_retry_budget -= 1;
                     log::warn!(
@@ -549,6 +551,8 @@ async fn cmd_download_file_owned(
         }
     }
     transfer_account.validate()?;
+    #[cfg(all(windows, desktop))]
+    crate::v01_host::remote_complete(&tid, downloaded)?;
     let publication = publish_download_file(
         partial_path.clone(),
         destination.clone(),

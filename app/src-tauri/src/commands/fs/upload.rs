@@ -494,6 +494,8 @@ pub(super) async fn cmd_upload_file_inner(
         };
 
         let digest = reader.finish(size);
+        #[cfg(all(windows, desktop))]
+        crate::v01_host::stream_digest(digest.as_deref())?;
         #[cfg(desktop)]
         let (media, caption) = (
             upload_publication::document(uploaded_file.clone(), None),
