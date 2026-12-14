@@ -49,3 +49,26 @@ function Get-StatePath([string]$Root,[string]$Name){
  if([IO.File]::Exists($p)){[void](Get-RegularFile $p)}
  return $p
 }
+
+function Get-PilotKnownFolder([string]$Name){
+ return [Environment]::GetFolderPath([Environment+SpecialFolder]$Name,'DoNotVerify')
+}
+function Get-PilotProfile {
+ # Check every supplied string before touching any of the configured paths.
+ $profilePath=$env:USERPROFILE
+ $localPath=$env:LOCALAPPDATA
+ $roamingPath=$env:APPDATA
+ if(!$IsWindows -or $profilePath -notmatch '^C:\\[^:/*?"<>|\x00-\x1f]+$' -or
+    $profilePath -match '[. ](\\|$)|\\$' -or
+    $localPath -ine "$profilePath\AppData\Local" -or
+    $roamingPath -ine "$profilePath\AppData\Roaming" -or
+    $profilePath -ine (Get-PilotKnownFolder UserProfile) -or
+    $localPath -ine (Get-PilotKnownFolder LocalApplicationData) -or
+    $roamingPath -ine (Get-PilotKnownFolder ApplicationData)){
+  throw 'Perfil no local o redirigido.'
+ }
+ return @{
+  Local=(Assert-LocalPath $localPath -Directory)
+  Roaming=(Assert-LocalPath $roamingPath -Directory)
+ }
+}

@@ -87,7 +87,11 @@ function report(name,args={}){
   const candidates=Number(inv.candidates);
   if(name==='td_inventory')return {categories,candidates,utc:Number(inv.utc),errors:Number(inv.errors)};
   if(name==='td_find_duplicates')return {possibleFiles:Number(inv.possibleFiles),confirmed:false};
-  if(name==='td_pending_actions')return {requiresIndependentRecovery:summary().legacyMatches+summary().webdavMatched-(summary().independentRecovery==='native-1MiB-local-match'?1:0),candidates,cleanupAuthorized:false,unresolved:summary().uncertain};
+  if(name==='td_pending_actions'){
+   // A local hash match cannot establish provenance or identify a journal entry.
+   const state=summary();
+   return {...views.get(name)[1](state),candidates,cleanupAuthorized:false,unresolved:state.uncertain};
+  }
   const fs=statfsSync('C:/');
   return {freeBytes:fs.bavail*fs.bsize,candidates};
  }
@@ -147,7 +151,7 @@ function summary(){
   if(status==='UNCERTAIN'||status==='READING')out.uncertain++;
  }
  if(process.platform==='win32'){out.uploadReserved+=2*1024**2;out.downloadReserved+=1700*1024**2;
-  try{if(report('td_verify_backup').localMatch)out.independentRecovery='native-1MiB-local-match'}catch{}}
+ }
  return out;
 }
 if(process.argv.includes('--summary')){
