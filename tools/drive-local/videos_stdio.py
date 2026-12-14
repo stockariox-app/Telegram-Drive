@@ -118,7 +118,7 @@ def invalid_constant(_):
     raise ValueError
 
 
-def serve(session):
+def serve(session, catalog=tools, name="videos-offline"):
     initialized = ready = False
     while line := sys.stdin.buffer.readline(MAX_LINE + 1):
         if len(line) > MAX_LINE:
@@ -146,14 +146,14 @@ def serve(session):
                 version = params.get("protocolVersion")
                 result = dict(protocolVersion=version if version in PROTOCOLS else PROTOCOLS[0],
                               capabilities={"tools": {}},
-                              serverInfo={"name": "videos-offline", "version": "0.1.0"})
+                              serverInfo={"name": name, "version": "0.1.0"})
                 initialized = True
             elif method == "ping" and not params:
                 result = {}
             elif ready and method == "tools/list" and not params:
                 if session:
                     session.authorize()
-                result = {"tools": tools() if session else []}
+                result = {"tools": catalog() if session else []}
             elif ready and method == "tools/call":
                 if not session:
                     raise PermissionError
@@ -164,7 +164,7 @@ def serve(session):
             else:
                 raise ValueError
             response["result"] = result
-        except PermissionError:
+        except OSError:
             response["error"] = {"code": -32001, "message": "Capacidad no disponible"}
         except (ValueError, TypeError, KeyError, RecursionError):
             response["error"] = {"code": -32602, "message": "Solicitud no admitida"}
