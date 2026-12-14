@@ -8,14 +8,31 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference='Stop'
 $ProgressPreference='SilentlyContinue'
-$root=Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'DriveLocal'
+$local=if($IsWindows){$env:LOCALAPPDATA}else{[Environment]::GetFolderPath('LocalApplicationData')}
+$root=Join-Path $local 'DriveLocal'
 [void][IO.Directory]::CreateDirectory($root)
 $journal=Join-Path $root 'events.jsonl'
 function Save-Event([string]$Id,[string]$Status,[long]$Bytes) {
  $row=[ordered]@{id=$Id;status=$Status;bytes=$Bytes;utc=[datetime]::UtcNow.ToString('o')}
  [IO.File]::AppendAllText($journal,($row|ConvertTo-Json -Compress)+[Environment]::NewLine)
 }
+function Assert-Local([string]$InputPath) {
+ if($IsWindows){
+  if($InputPath -notmatch '^C:\\' -or $InputPath.Substring(2) -match '[:/]|(^|\\)\.{1,2}(\\|$)' -or
+     [IO.DriveInfo]::new('C').DriveType -ne 'Fixed'){throw 'Se requiere una ruta local absoluta de C.'}
+ }elseif(!$InputPath.StartsWith('/')){throw 'Se requiere ruta absoluta'}
+ $cursor=[IO.Path]::GetFullPath($InputPath)
+ $parts=[Collections.Generic.Stack[string]]::new()
+ while($cursor){
+  $parts.Push($cursor)
+  $cursor=[IO.Path]::GetDirectoryName($cursor)
+ }
+ foreach($part in $parts){
+  if([int][IO.File]::GetAttributes($part) -band 0x441400){throw 'Enlace o elemento sin conexión'}
+ }
+}
 function SourceFile([string]$Path) {
+ Assert-Local $Path
  $f=Get-Item -LiteralPath $Path -Force
  if ($f -isnot [IO.FileInfo] -or $f.FullName -match '^(?i:D:|\\)' -or
      ($f.Attributes -band ([IO.FileAttributes]::ReparsePoint -bor [IO.FileAttributes]::Offline))) {
@@ -26,6 +43,7 @@ function SourceFile([string]$Path) {
 if($Action -eq 'Inventory'){
  if(!$Source){$Source=@((Join-Path $HOME 'Downloads'),(Join-Path $HOME 'Videos'))}
  $items=foreach($dir in $Source){
+  try{Assert-Local $dir}catch{continue}
   $d=Get-Item -LiteralPath $dir -ErrorAction SilentlyContinue
   if(!$d -or !$d.PSIsContainer -or $d.FullName -match '^(?i:D:|\\)' -or ($d.Attributes -band 1024)){continue}
   Get-ChildItem -LiteralPath $d.FullName -File | Where-Object {
@@ -51,6 +69,7 @@ if($Action -eq 'Compare'){
  return
 }
 if($Action -eq 'Mount'){
+ if($Letter -eq 'D'){throw 'Unidad excluida'}
  if(!$IsWindows){throw 'Montaje disponible únicamente en Windows.'}
  if(Get-PSDrive -Name $Letter -ErrorAction SilentlyContinue){throw 'Letra ocupada. No se cambió la unidad.'}
  if(!(Get-Service WebClient -ErrorAction SilentlyContinue)){throw 'WebClient no disponible. Conserve la ubicación existente.'}
@@ -111,7 +130,7 @@ try{
  foreach($path in $Source){
   $stage='Archivo no disponible o no apto para el piloto'
   $f=SourceFile $path
-  if($f.Length -le 0 -or $f.Length -gt 500MB){throw 'Tamaño'}
+  if($f.Length -le 0 -or $f.Length -gt 1GB){throw 'Tamaño'}
   $name=if($RemoteName){$RemoteName}else{$f.Name}
   $target=$dest+(Segment $name)
   $stream=[IO.File]::Open($f.FullName,'Open','Read','Read')
@@ -124,10 +143,10 @@ try{
    if($status -eq 404 -and $Action -eq 'Copy'){
     if(Test-Path -LiteralPath $journal){
      $prior=Get-Content -LiteralPath $journal | ForEach-Object {$_|ConvertFrom-Json} | Where-Object id -eq $id | Select-Object -Last 1
-     if($prior -and $prior.status -eq 'UNCERTAIN'){$stage='Operación incierta. Revise el destino y use Verify';throw 'Pendiente'}
+     if($prior){$stage='Operación incierta. Revise el destino y use Verify';throw 'Pendiente'}
     }
     $stage='Copia sin confirmar. Revise Telegram y use Verify antes de repetir'
-    if($IsWindows -and (Get-PSDrive C).Free -lt (10GB+$f.Length)){ $stage='Espacio insuficiente para la caché';throw 'Disco'}
+    if($IsWindows -and (Get-PSDrive C).Free -lt (12GB+2*$f.Length)){ $stage='Espacio insuficiente para la caché';throw 'Disco'}
     Save-Event $id 'UNCERTAIN' $f.Length
     $pending=$true
     $r=Request 'PUT' $target $stream
@@ -143,7 +162,7 @@ try{
    if($remote -ne $digest){Save-Event $id 'MISMATCH' $f.Length; $stage='SHA-256 diferente. No se reemplazó el destino';throw 'Hash'}
    if($pending -and (Get-FileHash -LiteralPath $f.FullName -Algorithm SHA256).Hash -ne $digest){throw 'Cambio local'}
    Save-Event $id 'VERIFIED' $f.Length
-   Write-Host "SHA-256 coincide: $name ($($f.Length) bytes). Original conservado."
+   Write-Host "SHA-256 coincide: ($($f.Length) bytes). Original conservado."
   }finally{$stream.Dispose()}
  }
 } catch {throw "Proceso detenido. $stage. No se ha solicitado eliminar ningún original."}

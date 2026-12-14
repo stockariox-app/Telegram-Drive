@@ -61,11 +61,12 @@ with tempfile.TemporaryDirectory() as temp:
     journal=Path(temp)/'DriveLocal/events.jsonl'
     assert 'mp4' not in journal.read_text() and key not in journal.read_text()
     print('OK: inventory, loopback, copy, retry, verify, mismatch, uncertain PUT, redaction')
-    calls=[("initialize",{}),("tools/list",{}),("tools/call",{"name":"drive_backup_summary"}),("tools/call",{"name":"delete"})]
+    calls=[("initialize",{}),("tools/list",{}),("tools/call",{"name":"drive_backup_summary"}),("tools/call",{"name":"delete"}),("tools/call",{"name":"td_search","arguments":{"path":"C:/"}})]
     lines=[json.dumps(dict(jsonrpc="2.0",id=i,method=m,params=p)) for i,(m,p) in enumerate(calls)]
     response=subprocess.check_output(["node","summary.mjs"],env=env,input="\n".join(lines)+"\n",text=True)
     results=list(map(json.loads,response.splitlines()))
-    assert len(results[1]["result"]["tools"])==1 and "error" in results[3]
+    assert len(results[1]["result"]["tools"])==12 and "error" in results[3]
+    assert results[4]["result"]["isError"]
     report=json.loads(results[2]["result"]["content"][0]["text"])
     assert report==dict(verified=0,verifiedBytes=0,mismatch=1,uncertain=1,lastInventoryLogicalBytes=17)
     assert "mp4" not in response and key not in response
