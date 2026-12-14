@@ -100,6 +100,13 @@ class Trial(unittest.TestCase):
             self.assertTrue(r.returncode==2 and r.stdout.startswith(b"CERRADO"))
             self.assertNotIn(b"FICHA",r.stdout)
 
+    def test_scope_console_refuses_redirection_before_any_query(self):
+        entry = str(Path(__file__).with_name("pair_scope.py"))
+        for arg in ("A","B","--lab"):
+            r=subprocess.run([sys.executable,"-I","-B","-S",entry,arg],
+                             input=b"SI\\n",capture_output=True,timeout=6)
+            self.assertTrue(r.returncode==2 and r.stdout.startswith(b"CERRADO") and not r.stderr)
+
     def test_wrong_or_generic_entry(self):
         for wrong in ("SI","own","mismatch"):
             with self.pair() as (a,b,fa,fb):

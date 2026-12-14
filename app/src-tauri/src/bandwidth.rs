@@ -49,8 +49,8 @@ impl Default for BandwidthStats {
     }
 }
 
-/// Successful declared payload is durable. Admission holds remain in memory,
-/// so killing an unfinished transfer cannot charge it again on restart.
+/// Normal transfers commit on success. The one-shot V01 path instead
+/// converts its existing hold to a full durable charge before payload I/O.
 pub struct BandwidthManager {
     pub file_path: PathBuf,
     accounting: Mutex<Accounting>,
@@ -107,10 +107,30 @@ impl BandwidthReservation {
         })
     }
     #[cfg(all(windows, desktop))]
-    pub(crate) fn commit_checked(&mut self) -> Result<(), String> {
-        if self.completed { return Err("Already accounted".into()); }
+    pub(crate) fn prepay_v01(
+        &mut self,
+        bytes: u64,
+        upload: bool,
+        mut validate: impl FnMut() -> Result<(), String>,
+    ) -> Result<(), String> {
+        if self.completed {
+            return Err("Already accounted".into());
+        }
+        validate()?;
+        let direction = if upload {
+            ReservationDirection::Upload
+        } else {
+            ReservationDirection::Download
+        };
+        // The same reservation must never get a second completion attempt.
+        // On persistence failure the transfer stops and any conservatively
+        // charged bytes stay in memory. There is no refund on cancellation.
         self.completed = true;
-        self.manager.commit(self.id)
+        if let Err(error) = self.manager.charge_v01(self.id, bytes, direction) {
+            self.manager.release(self.id);
+            return Err(error);
+        }
+        validate()
     }
     pub fn commit(&mut self) {
         if self.completed {
@@ -413,6 +433,23 @@ impl BandwidthManager {
     pub(crate) fn set_date(&self, date: Date) {
         *self.date.lock().unwrap_or_else(|e| e.into_inner()) = Some(date);
     }
+    #[cfg(all(windows, desktop))]
+    fn charge_v01(&self, id: u64, bytes: u64, direction: ReservationDirection) -> Result<(), String> {
+        let mut state = self.accounting.lock().map_err(|_| "Bandwidth accounting unavailable")?;
+        self.prepare(&mut state)?;
+        let hold = state.holds.get(&id).ok_or("Bandwidth reservation expired")?;
+        // used() already includes this exact reservation. Do not ask for
+        // another payload's worth of free quota when converting it to usage.
+        if bytes == 0 || hold.direction != direction || hold.bytes != bytes
+            || hold.reserved_bytes != bytes || hold.already_charged
+            || hold.publication_key.as_ref().is_some_and(|key| state.stats.publication_charges.contains_key(key))
+            || Self::used(&state)? > state.stats.limit_bytes
+        {
+            return Err("V01 requires an exact uncharged reservation".into());
+        }
+        self.finish_hold(&mut state, id)
+    }
+
     fn commit(&self, id: u64) -> Result<(), String> {
         let mut state = self
             .accounting
@@ -420,6 +457,10 @@ impl BandwidthManager {
             .map_err(|_| "Bandwidth accounting unavailable")?;
         // Retain a conservative charge even if period rollover cannot be saved.
         let _ = self.prepare(&mut state);
+        self.finish_hold(&mut state, id)
+    }
+
+    fn finish_hold(&self, state: &mut Accounting, id: u64) -> Result<(), String> {
         let hold = state
             .holds
             .remove(&id)
@@ -437,7 +478,7 @@ impl BandwidthManager {
         if let Some(key) = hold.publication_key {
             state.stats.publication_charges.insert(key, hold.bytes);
         }
-        self.persist(&mut state)
+        self.persist(state)
     }
     pub fn check_and_reset(&self) {
         let mut state = self.accounting.lock().unwrap_or_else(|e| e.into_inner());

@@ -462,6 +462,10 @@ pub(super) async fn cmd_upload_file_inner(
         ready().await?;
         #[cfg(all(windows, desktop))]
         crate::v01_host::before_send(&app_handle, folder_id, size, &peer, false).await?;
+        #[cfg(all(windows, desktop))]
+        if crate::v01_host::active() {
+            upload_reservation.prepay_v01(size, true, crate::v01_host::current_stream)?;
+        }
         let (uploaded_file, resumed) = match send_upload_stream(
             &client,
             resumable.as_ref(),
@@ -498,7 +502,6 @@ pub(super) async fn cmd_upload_file_inner(
         let digest = reader.finish(size);
         #[cfg(all(windows, desktop))]
         if crate::v01_host::active() {
-            upload_reservation.commit_checked()?;
             crate::v01_host::stream_digest(digest.as_deref())?;
         }
         #[cfg(desktop)]

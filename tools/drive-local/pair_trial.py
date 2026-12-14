@@ -135,10 +135,13 @@ def read_line(label, ttl):
     return raw.strip().decode("ascii")
 
 
-def exchange(role, *, lab):
+def exchange(role, *, lab, scope=None):
     require(role in ("A", "B") and type(lab) is bool)
     other = "B" if role == "A" else "A"
     mode = "LABORATORIO" if lab else "COTEJO LOCAL"
+    if scope is not None:
+        require(not lab)
+        mode = "COTEJO NATIVO"
     wire = str.lower if lab else str.upper
     start = int(time.time())
     end, deadline = start + TTL, time.monotonic() + TTL
@@ -159,7 +162,8 @@ def exchange(role, *, lab):
         # Different role encodings and transcript domains prevent lab/console crossover.
         own = wire(role).encode()+start.to_bytes(4,"big")+device.point
         print(mode + " | " + ("A EMISOR" if role=="A" else "B LECTOR") +
-              " | 5 min | Sin Telegram. Ctrl+C cancela.")
+              (" | 5 min | Sin Telegram." if scope is None else " | 5 min | Solo lectura nativa.") +
+              " Ctrl+C cancela.")
         print("FICHA " + role + " " + encode(own))
         remote, until = decode(ask("Pega solo FICHA de "+other+" y pulsa Enter."),
                                wire(other), time.time())
@@ -183,6 +187,13 @@ def exchange(role, *, lab):
             require(hmac.compare_digest(entered.upper(), expected))
             alive()
             print("COTEJO A " + fingerprint(transcript,"A") + " | B " + fingerprint(transcript,"B"))
+            if scope is not None:
+                # Derive one private challenge. Neither the scope nor the nonce goes to stdio.
+                nonce = hmac.digest(key, b"TD460/native-scope/v1\0" + transcript, "sha256")
+                commitment = scope(role, nonce)
+                require(type(commitment) is bytes and len(commitment) == 32 and any(commitment))
+                alive()
+                transcript += b"/scope/" + commitment
             print("PRUEBA " + role + " " + answer(key,transcript,role))
             reply = ask("Introduce la prueba de "+other+".")
             require(hmac.compare_digest(reply, answer(key,transcript,other)))
@@ -190,6 +201,8 @@ def exchange(role, *, lab):
             session = hashlib.sha256(DOMAIN+b"session"+transcript).hexdigest()[:12].upper()
             print(mode + " " + role + " | SESION " + session, flush=True)
             print("Sin permisos. Este resultado no acredita presencia ni confirma el otro equipo.")
+            if scope is not None:
+                print("Coincidencia puntual de cuenta y canal en esta consola. Sin autorizacion de copia.")
             if not lab:
                 print("Confirma aparte solo si viste ambas huellas y el mismo codigo de sesion en ambos equipos.")
         finally:

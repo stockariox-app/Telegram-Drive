@@ -326,6 +326,11 @@ async fn cmd_download_file_owned(
         }
         let Some(grammers_client::types::Media::Document(doc)) = msg.media()
             else { return Err("V01 blocked".into()) };
+        // V01 is ordinary plaintext only. A suspected envelope would fetch
+        // header bytes before this path's reservation and use another reader.
+        if crate::workspace::envelope_cache::suspected_envelope(doc.name(), msg.text()) {
+            return Err("V01 envelope not supported".into());
+        }
         crate::v01_host::exact_download(folder_id, message_id, doc.id(), doc.size() as u64)?;
     }
     #[cfg(desktop)]
@@ -424,7 +429,6 @@ async fn cmd_download_file_owned(
 
     // Stream into a private sibling file. The destination remains untouched
     // until the complete payload has been flushed, synced, and verified.
-    let mut download_iter = client.iter_download(&media);
     let destination = std::path::PathBuf::from(&actual_save_path);
     let parent = destination
         .parent()
@@ -444,6 +448,21 @@ async fn cmd_download_file_owned(
     let mut chunk_retry_budget = net_config.retry_attempts();
     let mut chunks_received: i32 = 0;
 
+    #[cfg(all(windows, desktop))]
+    if crate::v01_host::active() {
+        if state.cancelled_transfers.read().await.contains(&tid) {
+            return Err("Transfer cancelled".into());
+        }
+        transfer_account.validate()?;
+        let grammers_client::types::Media::Document(doc) = &media else {
+            return Err("V01 blocked".into());
+        };
+        bandwidth_reservation.prepay_v01(total_size, false, || {
+            crate::v01_host::exact_download(folder_id, message_id, doc.id(), total_size)?;
+            crate::v01_host::current_stream()
+        })?;
+    }
+    let mut download_iter = client.iter_download(&media);
     while let Some(chunk) = download_iter.next().await.transpose() {
         // Check cancellation
         if state.cancelled_transfers.read().await.contains(&tid) {

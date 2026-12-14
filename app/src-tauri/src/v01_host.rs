@@ -48,6 +48,8 @@ pub(crate) struct Approval {
     pub challenge: [u8; 32],
     // Live host callback: authenticate the exact plan and other device, recheck
     // authorization, private audience agreement, budget and available space.
+    // Budget is the entitlement for THIS operation, inclusive of its reserved
+    // or prepaid bytes, not the remaining quota available to other operations.
     // No issuer is installed in the production app.
     pub lease: fn(&Approval) -> Result<(u64, u64, Instant), ()>,
 }
@@ -273,6 +275,16 @@ pub(crate) fn observed(proof: &crate::upload_publication::PublicationProof) {
 }
 
 pub(crate) fn active() -> bool { ACTIVE.try_with(|_| ()).is_ok() }
+
+// Called on both sides of the synchronous durable debit. A lost task-local
+// grant or a revocation during persistence never permits the first byte.
+pub(crate) fn current_stream() -> Result<(), String> {
+    let gate = ACTIVE.try_with(Arc::clone).map_err(|_| "V01 detached")?;
+    if !gate.stream.load(Ordering::Acquire) || gate.plan.current().is_err() {
+        return Err("V01 withdrawn".into());
+    }
+    Ok(())
+}
 
 async fn clean_destination(app: &tauri::AppHandle, a: &Approval) -> Result<(), ()> {
     let state = app.state::<TelegramState>();

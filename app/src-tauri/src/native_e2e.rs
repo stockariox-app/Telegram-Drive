@@ -1602,6 +1602,35 @@ impl Driver {
         if command == "v01_history" {
             return crate::v01_host::pair::fixture::run(&self.root, &request);
         }
+        #[cfg(all(windows, desktop))]
+        if command == "v01_first_byte" {
+            // Only the synthetic profile reaches this driver. The effect here
+            // is one local marker byte, never a production gate or network call.
+            use std::io::Write;
+            let upload = request["upload"].as_bool().ok_or("Missing direction")?;
+            let lease = text(&request, "lease")?;
+            if request != json!({"command":command,"upload":upload,"lease":lease}) {
+                return Err("Unexpected fixture field".into());
+            }
+            let mut checked = false;
+            let hold = self.bandwidth_hold.as_mut().ok_or("No quota hold")?;
+            hold.prepay_v01(17, upload, || {
+                match lease {
+                    "current" => Ok(()),
+                    "missing" => crate::v01_host::current_stream(),
+                    "expired_after_debit" if !checked => {
+                        checked = true;
+                        Ok(())
+                    }
+                    _ => Err("V01 fixture withdrawn".into()),
+                }
+            })?;
+            let marker = self.root.join("v01-first-byte.bin");
+            let mut file = std::fs::OpenOptions::new().write(true).create_new(true)
+                .open(marker).map_err(error)?;
+            file.write_all(&[1]).and_then(|_| file.sync_all()).map_err(error)?;
+            return Ok(json!(true));
+        }
         if command == "offline_export_pack_fixture" {
             return crate::file_export::fixture::pack(&self.root, &request);
         }
