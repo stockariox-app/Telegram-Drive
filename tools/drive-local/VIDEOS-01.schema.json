@@ -1,0 +1,68 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "VIDEOS-01 · Solicitud local de consulta o simulación, sin efectos",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "version",
+    "request_id",
+    "operation",
+    "batch",
+    "scope",
+    "dry_run"
+  ],
+  "properties": {
+    "version": {
+      "const": 1
+    },
+    "request_id": {
+      "type": "string",
+      "pattern": "^[a-f0-9]{32}$",
+      "minLength": 32,
+      "maxLength": 32
+    },
+    "operation": {
+      "enum": [
+        "td_video_status",
+        "td_video_plan"
+      ]
+    },
+    "batch": {
+      "const": "VIDEOS-01"
+    },
+    "scope": {
+      "const": "local-bound"
+    },
+    "dry_run": {
+      "const": true
+    },
+    "item": {
+      "enum": [
+        "V01",
+        "V02",
+        "V03",
+        "V04",
+        "V05"
+      ]
+    }
+  },
+  "if": {
+    "properties": {
+      "operation": {
+        "const": "td_video_plan"
+      }
+    }
+  },
+  "then": {
+    "required": [
+      "item"
+    ]
+  },
+  "else": {
+    "not": {
+      "required": [
+        "item"
+      ]
+    }
+  }
+}
