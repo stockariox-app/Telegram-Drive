@@ -287,9 +287,15 @@ pub(crate) fn history(
     app: &tauri::AppHandle, pin: &ArchivePin, expected: &[u8;64],
 ) -> Result<ReceiptState, Block> {
     let root = app.path().app_local_data_dir().map_err(|_| Block::Unreadable)?;
+    read_history(&root, pin, expected)
+}
+
+fn read_history(
+    root: &std::path::Path, pin: &ArchivePin, expected: &[u8;64],
+) -> Result<ReceiptState, Block> {
     let stored = read_slot(&root.join("v01-reader.consumed"), 64)?;
     compare(&stored, expected)?;
-    pin.verify(&root, expected)?;
+    pin.verify(root, expected)?;
     Ok(ReceiptState::AlreadyConfirmed)
 }
 
@@ -344,43 +350,6 @@ pub(crate) async fn reconcile(
     Ok(ReceiptState::RemoteOnly)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use ed25519_dalek::{Signer, SigningKey};
-
-    #[test]
-    fn consumption_is_exact_and_does_not_repair_slots() {
-        let sig = [17u8;64];
-        assert_eq!(compare(&sig, &sig), Ok(ReceiptState::AlreadyConfirmed));
-        for n in 0..64 { assert_eq!(compare(&sig[..n], &sig), Err(Block::Partial)); }
-        assert_eq!(compare(&[17;65], &sig), Err(Block::Conflict));
-        for n in 0..64 {
-            let mut changed = sig;
-            changed[n] ^= 1;
-            assert_eq!(compare(&changed, &sig), Err(Block::Conflict));
-        }
-    }
-
-    #[test]
-    fn completion_cannot_be_rebound() {
-        let k = SigningKey::from_bytes(&rand::random::<[u8;32]>());
-        let b = Endpoint {
-            device: [2;32], agent: [3;32], process: 4, image: [5;32],
-            key: k.verifying_key().to_bytes(),
-        };
-        let body = completion([7;32], 8, 9, 10, [11;32]);
-        let sig = k.sign(&body).to_bytes();
-        assert!(check(&b, &body, &sig).is_ok());
-        for wrong in [
-            completion([6;32], 8, 9, 10, [11;32]),
-            completion([7;32], 7, 9, 10, [11;32]),
-            completion([7;32], 8, 8, 10, [11;32]),
-            completion([7;32], 8, 9, 11, [11;32]),
-            completion([7;32], 8, 9, 10, [12;32]),
-        ] { assert!(check(&b, &wrong, &sig).is_err()); }
-        let other = SigningKey::from_bytes(&rand::random::<[u8;32]>());
-        let a = Endpoint { key: other.verifying_key().to_bytes(), ..b };
-        assert!(check(&a, &body, &sig).is_err());
-    }
-}
+#[cfg(feature = "native-e2e")]
+#[path = "native_e2e/v01_history.rs"]
+pub(crate) mod fixture;

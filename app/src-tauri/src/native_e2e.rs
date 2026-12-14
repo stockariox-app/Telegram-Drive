@@ -1598,6 +1598,10 @@ impl Driver {
 
     async fn dispatch(&mut self, request: Value) -> Result<Value, String> {
         let command = text(&request, "command")?.to_owned();
+        #[cfg(all(windows, desktop))]
+        if command == "v01_history" {
+            return crate::v01_host::pair::fixture::run(&self.root, &request);
+        }
         if command == "offline_export_pack_fixture" {
             return crate::file_export::fixture::pack(&self.root, &request);
         }

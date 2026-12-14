@@ -55,6 +55,9 @@ mod sync_paths;
 mod sync_transactions;
 #[path = "native_e2e/upload_order.rs"]
 mod upload_order;
+#[cfg(windows)]
+#[path = "native_e2e/v01_history.rs"]
+mod v01_history;
 
 #[cfg(unix)]
 #[path = "native_e2e/multipart_surfaces.rs"]

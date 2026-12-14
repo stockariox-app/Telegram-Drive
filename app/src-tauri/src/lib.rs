@@ -71,6 +71,10 @@ pub mod commands;
 mod native_scope;
 #[cfg(all(windows, desktop))]
 mod v01_host;
+#[cfg(all(windows, desktop))]
+mod drive_live_probe;
+#[cfg(all(windows, desktop))]
+mod drive_live_ipc;
 pub mod error_codes;
 mod external_files;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -1442,6 +1446,8 @@ pub fn run() {
             // Clear staging leftovers from crashed or abandoned transfers.
             tauri::async_runtime::spawn_blocking(temp_artifacts::sweep_stale_staging);
 
+            #[cfg(all(windows, desktop))]
+            drive_live_ipc::opt_in(app.handle().clone());
             workspace::start_background(app.handle().clone());
             file_inventory::start_background(app.handle().clone());
             Ok(())

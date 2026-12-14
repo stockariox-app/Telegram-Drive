@@ -142,9 +142,9 @@ def serve(session, catalog=tools, name="videos-offline", *, publish=None):
             if type(rid) not in (str, int) or len(str(rid)) > 96:
                 raise ValueError
             response["id"] = rid
-            # Only these two local servers accept transport metadata. Never
+            # Only these local servers accept transport metadata. Never
             # forward it into the operation, authorization, logs or response.
-            if (name in ("td-eva-local", "td-native-read-p0")
+            if (name in ("td-eva-local", "td-native-read-p0", "td-drive-live")
                     and method in ("tools/list", "tools/call")
                     and "_meta" in params):
                 if type(params.pop("_meta")) is not dict:
