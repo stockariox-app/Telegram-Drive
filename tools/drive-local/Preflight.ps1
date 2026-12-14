@@ -39,5 +39,19 @@ try{
   $result.upBytes=$usage.up_bytes
   $result.downBytes=$usage.down_bytes
  }
+ $src="$env:LOCALAPPDATA\DriveLocal\Synthetic\td-pilot-1-MiB.bin"
+ $dst="$env:USERPROFILE\Downloads\td-pilot-1-MiB.bin"
+ try{
+  $original=Get-RegularFile $src
+  $restored=Get-RegularFile $dst
+  $receipt=Get-RegularFile ($src+'.sha256')
+  if($original.Length -eq 1MB -and $restored.Length -eq 1MB -and $receipt.Length -eq 64){
+   $expected=[IO.File]::ReadAllText($receipt.FullName)
+   if((Get-FileHash -LiteralPath $original.FullName).Hash -ceq $expected -and
+      (Get-FileHash -LiteralPath $restored.FullName).Hash -ceq $expected){
+    $result.independentRecovery='native-1MiB-local-match'
+   }
+  }
+ }catch{$result.independentRecovery='unavailable'}
  $result | ConvertTo-Json
 }catch{throw 'No se pudo confirmar el diagnóstico completo de Windows. Conserve el montaje existente.'}
