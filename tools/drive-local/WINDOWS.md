@@ -1,6 +1,8 @@
 # Retomar el piloto en la laptop
 
-## Punto de partida
+Ver [estado y pruebas reales posteriores](CHECKPOINT.md). Las instrucciones siguientes describen la base de Jade y el montaje de sesión.
+
+## Punto de partida histórico
 
 Usar una copia independiente de la rama de desarrollo en C local. Comprobar el commit publicado y los cambios locales antes de integrar. Preservar el trabajo de otras sesiones. No usar D para código, caché, temporales o diagnósticos. No alterar la ubicación jumaDrive, Tailscale, el VPS, protecciones ni cuentas comerciales. No usar consola elevada por defecto. No enviar enlaces, contraseñas, rutas, inventarios, nombres personales ni capturas de propiedades de unidades.
 

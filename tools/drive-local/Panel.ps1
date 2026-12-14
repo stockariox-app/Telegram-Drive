@@ -32,6 +32,7 @@ Instantánea del $(Get-Date -Format 'dd/MM/yyyy HH:mm:ss') · Para actualizar, e
 <section><article>Unidad T:<b>$volume</b></article><article>Libre en C:<b>$free GiB</b></article><article>Uso semanal en GiB<b>$used / $quota</b></article></section>
 <h2>Verificación SHA-256</h2>
 <p>$([int]$stats.legacyMatches+[int]$stats.webdavMatched) coincidencias históricas · $([int]$stats.uncertain) sin confirmar · $([int]$stats.mismatch) diferencias</p>
+<p>Restauración nativa de 1 MiB · $(if($stats.independentRecovery -eq 'native-1MiB-local-match'){'SHA-256 coincide'}else{'sin confirmar'})</p>
 <aside>Conserva los originales. El historial incluye pruebas sintéticas. Una coincidencia no autoriza eliminar el archivo.</aside>
 <h2>Inventario parcial</h2><table><tr><th>Unidad</th><th>Archivos</th><th>GiB lógicos</th><th>GiB de video</th></tr>$rows</table>
 <p>$([int]$inv.candidates) candidatos · $([int]$inv.possibleFiles) con tamaño y extensión repetidos. La cuota contratada de Google no se deduce de las unidades virtuales.</p>

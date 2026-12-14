@@ -32,12 +32,9 @@ Ejecutar en la carpeta de herramientas con PowerShell 7.2 o posterior. Elegir un
 node summary.mjs --summary
 ~~~
 
-Para el cliente MCP local configurar node y la ruta absoluta al script como único argumento. Herramientas sin parámetros disponibles en esta revisión
+En Windows, registrar summary.mjs mediante Node por stdio. El conector local ofrece 14 consultas, incluidas td_search y td_list_files con filtros de unidad, categoría y desplazamiento. td_verify_backup recalcula únicamente el hash de la restauración local de prueba. No inicia descargas.
 
-- drive_backup_summary, td_health, td_inventory y td_storage_summary
-- td_backup_status, td_transfer_status, td_pending_actions y td_error_report
-
-La salud corresponde al diario local. El estado de Telegram, la cuenta y T siguen sin confirmación. El resumen requiere un diario existente y válido de hasta 16 MiB. Aún faltan las consultas remotas, la recuperación independiente y la integración con EVA. No publicar WebDAV o REST ni habilitar una cola remota sin autorización específica.
+Consultar el [checkpoint de integración](CHECKPOINT.md) para montaje persistente, autorización local, inventario ampliado, reservas del piloto y evidencia real.
 
 ## Pruebas y límites
 

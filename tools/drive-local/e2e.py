@@ -106,7 +106,7 @@ with tempfile.TemporaryDirectory() as temp:
     lines=[json.dumps(dict(jsonrpc="2.0",id=i,method=m,params=p)) for i,(m,p) in enumerate(calls)]
     response=subprocess.check_output(["node","summary.mjs"],env=env,input="\n".join(lines)+"\n",text=True)
     results=list(map(json.loads,response.splitlines()))
-    assert len(results[1]["result"]["tools"])==12 and "error" in results[3] and "error" in results[4]
+    assert len(results[1]["result"]["tools"])==14 and "error" in results[3] and "error" in results[4]
     report=json.loads(results[2]["result"]["content"][0]["text"])
     assert report["webdavMatched"]==1 and report["matchedBytes"]==4
     assert report["mismatch"]==1 and report["uncertain"]==0

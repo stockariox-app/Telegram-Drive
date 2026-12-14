@@ -5,7 +5,21 @@ from pathlib import Path
 
 home = Path.home()
 out = Path(os.environ['LOCALAPPDATA']) / 'DriveLocal'
+if home.drive.upper()!='C:' or out.parent!=home/'AppData'/'Local':
+    raise RuntimeError('Perfil no local')
+for parent in (home,home/'AppData',out.parent):
+    if parent.lstat().st_file_attributes & 0x441400:
+        raise RuntimeError('Perfil redirigido')
 out.mkdir(exist_ok=True)
+if out.lstat().st_file_attributes & 0x441400:
+    raise RuntimeError('Registro redirigido')
+for target in ('items.json','inventory.json','candidatos.csv'):
+    try:
+        info=(out/target).lstat()
+        if info.st_nlink!=1 or info.st_file_attributes & 0x441400:
+            raise RuntimeError('Informe redirigido')
+    except FileNotFoundError:
+        pass
 skip = re.compile(r'password|contrase|credential|token|wallet|bitwarden|secret|private.key|claves|appdata|node_modules|windows|system volume|papelera', re.I)
 totals = collections.defaultdict(lambda: dict(files=0, logical=0, large=0, offline=0))
 candidates, sizes = [], collections.Counter()
@@ -31,7 +45,7 @@ def physical(path, mode):
 def scan(folder):
     global errors
     try:
-        if folder.lstat().st_file_attributes & 0x406:
+        if folder.lstat().st_file_attributes & 0x441406:
             return
         with os.scandir(folder) as it:
             for entry in it:
@@ -78,8 +92,11 @@ def scan(folder):
         errors += 1
 
 for root in roots:
-    if root.exists():
-        scan(root)
+    try:
+        root.lstat()
+    except FileNotFoundError:
+        continue
+    scan(root)
 with (out/'candidatos.csv').open('w',encoding='utf-8-sig',newline='') as f:
     w = csv.writer(f,delimiter=';')
     w.writerow('id ruta logico extension categoria modificado_ns motivo disponibilidad posible_duplicado destino estado riesgo fisico recuperable'.split())

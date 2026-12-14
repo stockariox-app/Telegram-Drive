@@ -20,6 +20,8 @@ const tool = {name:'drive_backup_summary',description:'Local audit totals only. 
   annotations:{readOnlyHint:true,destructiveHint:false,openWorldHint:false}};
 import {statfsSync, statSync} from 'node:fs';
 const names = {
+ td_verify_backup:'Recalcular SHA-256 de la muestra de 1 MiB y su restauración nativa local',
+ td_list_folders:'Presencia de las trece carpetas previstas en la última comprobación de T',
  td_search:'Buscar candidatos del inventario por categoría o unidad sin revelar nombres',
  td_list_files:'Candidatos del inventario local por identificador anónimo, hasta 25',
  td_health:'Disponibilidad de la unidad y cuota local',
@@ -46,6 +48,20 @@ function report(name,args={}){
   if(rule.enum?!rule.enum.includes(args[k]):!Number.isSafeInteger(args[k])||args[k]<0||args[k]>rule.maximum)throw Error();
  }
  if(process.platform!=='win32')return views.get(name)[1](summary());
+ if(name==='td_verify_backup'){
+  const hash=path=>createHash('sha256').update(readFileSync(path)).digest('hex').toUpperCase();
+  const src=journalPath('Synthetic/td-pilot-1-MiB.bin');
+  const dst=journalPath('restore');
+  if(lstatSync(src).size!==1048576||lstatSync(dst).size!==1048576)throw Error();
+  const digest=hash(src);
+  const receipt=readFileSync(journalPath('Synthetic/td-pilot-1-MiB.bin.sha256'),'utf8').trim();
+  return {bytes:1048576,localMatch:digest===receipt&&digest===hash(dst),liveTelegramCheck:false};
+ }
+ if(name==='td_list_folders'){
+  const r=JSON.parse(readFileSync(journalPath('folders.json'),'utf8'));
+  if(!Array.isArray(r.present)||r.present.length!==13||r.present.some(x=>typeof x!=='boolean'))throw Error();
+  return {utc:Number(r.utc),folders:r.present.map((present,i)=>({number:i+1,present}))};
+ }
  if(schema===filters){
   const items=JSON.parse(readFileSync(journalPath('items.json'),'utf8'));
   const offset=args.offset??0;
@@ -71,7 +87,7 @@ function report(name,args={}){
   const candidates=Number(inv.candidates);
   if(name==='td_inventory')return {categories,candidates,utc:Number(inv.utc),errors:Number(inv.errors)};
   if(name==='td_find_duplicates')return {possibleFiles:Number(inv.possibleFiles),confirmed:false};
-  if(name==='td_pending_actions')return {requiresIndependentRecovery:summary().legacyMatches+summary().webdavMatched,candidates,cleanupAuthorized:false,unresolved:summary().uncertain};
+  if(name==='td_pending_actions')return {requiresIndependentRecovery:summary().legacyMatches+summary().webdavMatched-(summary().independentRecovery==='native-1MiB-local-match'?1:0),candidates,cleanupAuthorized:false,unresolved:summary().uncertain};
   const fs=statfsSync('C:/');
   return {freeBytes:fs.bavail*fs.bsize,candidates};
  }
@@ -90,7 +106,7 @@ function journalPath(name='events.jsonl'){
  if(!root||resolve(root)!==root)throw Error();
  if(win&&(!/^C:\\[^:*?"<>|/]+$/i.test(root)||
     root.toLowerCase()!==join(process.env.USERPROFILE,'AppData','Local').toLowerCase()))throw Error();
- const file=name==='bandwidth.json'?join(process.env.USERPROFILE,'AppData','Roaming','com.cameronamer.telegramdrive',name):join(root,'DriveLocal',name);
+ const file=name==='restore'?join(process.env.USERPROFILE,'Downloads','td-pilot-1-MiB.bin'):name==='bandwidth.json'?join(process.env.USERPROFILE,'AppData','Roaming','com.cameronamer.telegramdrive',name):join(root,'DriveLocal',name);
  let part=parse(file).root;
  for(const segment of file.slice(part.length).split(sep)){
   part=join(part,segment);
@@ -130,7 +146,8 @@ function summary(){
   if(status==='MISMATCH')out.mismatch++;
   if(status==='UNCERTAIN'||status==='READING')out.uncertain++;
  }
- if(process.platform==='win32'){out.uploadReserved+=2*1024**2;out.downloadReserved+=1700*1024**2}
+ if(process.platform==='win32'){out.uploadReserved+=2*1024**2;out.downloadReserved+=1700*1024**2;
+  try{if(report('td_verify_backup').localMatch)out.independentRecovery='native-1MiB-local-match'}catch{}}
  return out;
 }
 if(process.argv.includes('--summary')){
