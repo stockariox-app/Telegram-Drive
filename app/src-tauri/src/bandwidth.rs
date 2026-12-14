@@ -106,6 +106,12 @@ impl BandwidthReservation {
             completed: false,
         })
     }
+    #[cfg(all(windows, desktop))]
+    pub(crate) fn commit_checked(&mut self) -> Result<(), String> {
+        if self.completed { return Err("Already accounted".into()); }
+        self.completed = true;
+        self.manager.commit(self.id)
+    }
     pub fn commit(&mut self) {
         if self.completed {
             return;

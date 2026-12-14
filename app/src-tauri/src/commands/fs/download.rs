@@ -319,7 +319,9 @@ async fn cmd_download_file_owned(
     #[cfg(desktop)]
     #[cfg(windows)]
     if crate::v01_host::active() {
-        if crate::multipart::kind(&msg) != crate::multipart::Kind::Ordinary || msg.id() != message_id {
+        if !matches!(&peer, grammers_client::types::Peer::Channel(c) if Some(c.raw.id) == folder_id)
+            || msg.peer_ref().id != peer.id()
+            || crate::multipart::kind(&msg) != crate::multipart::Kind::Ordinary || msg.id() != message_id {
             return Err("V01 blocked".into());
         }
         let Some(grammers_client::types::Media::Document(doc)) = msg.media()
@@ -487,6 +489,8 @@ async fn cmd_download_file_owned(
         if let Some(hash) = &mut digest {
             hash.update(&bytes);
         }
+        #[cfg(all(windows, desktop))]
+        crate::v01_host::remote_chunk(downloaded, &bytes)?;
         downloaded += bytes.len() as u64;
 
         // Time-based progress emission (every 250ms)
@@ -562,6 +566,8 @@ async fn cmd_download_file_owned(
     .await?;
     if publication.outcome == DownloadOutcome::Saved {
         partial_guard.disarm();
+        #[cfg(all(windows, desktop))]
+        crate::v01_host::saved(&publication.save_path)?;
     }
     log::info!(
         "Download verified and published to {} ({} bytes)",

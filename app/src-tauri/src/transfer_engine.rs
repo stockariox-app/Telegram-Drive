@@ -1716,6 +1716,8 @@ impl TransferEngine {
         &self,
         requests: Vec<TransferEnqueueRequest>,
     ) -> Result<Vec<TransferJob>, String> {
+        #[cfg(all(windows, desktop))]
+        let _sender = crate::v01_host::other_sender()?;
         for request in &requests {
             request.validate()?;
         }

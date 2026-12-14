@@ -58,6 +58,8 @@ fn capture_media(message_id: i32, media: Option<&tl::enums::MessageMedia>) {
         stored_size,
     };
     if proof.identity().is_some() {
+        #[cfg(all(windows, desktop))]
+        crate::v01_host::observed(&proof);
         let _ = PUBLICATION_PROOF.try_with(|slot| *slot.borrow_mut() = Some(proof));
     }
 }

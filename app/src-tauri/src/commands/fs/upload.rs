@@ -257,6 +257,8 @@ pub(super) async fn cmd_upload_file_inner(
     context: TransferContext<'_>,
     admitted_upload: Option<BandwidthReservation>,
 ) -> Result<String, String> {
+    #[cfg(all(windows, desktop))]
+    let _sender = crate::v01_host::other_sender()?;
     let transfer_account = capture_transfer_account(
         &context.app_handle,
         request.transfer_id.as_deref().unwrap_or_default(),
@@ -495,7 +497,10 @@ pub(super) async fn cmd_upload_file_inner(
 
         let digest = reader.finish(size);
         #[cfg(all(windows, desktop))]
-        crate::v01_host::stream_digest(digest.as_deref())?;
+        if crate::v01_host::active() {
+            upload_reservation.commit_checked()?;
+            crate::v01_host::stream_digest(digest.as_deref())?;
+        }
         #[cfg(desktop)]
         let (media, caption) = (
             upload_publication::document(uploaded_file.clone(), None),
