@@ -31,7 +31,7 @@ td,th{padding:10px;border-bottom:1px solid #cddce0}th:first-child{text-align:lef
 Instantánea del $(Get-Date -Format 'dd/MM/yyyy HH:mm:ss') · Para actualizar, ejecuta Panel.ps1
 <section><article>Unidad T:<b>$volume</b></article><article>Libre en C:<b>$free GiB</b></article><article>Uso semanal en GiB<b>$used / $quota</b></article></section>
 <h2>Verificación SHA-256</h2>
-<p>$([int]$stats.verified) coincidencias históricas · $([int]$stats.uncertain) sin confirmar · $([int]$stats.mismatch) diferencias</p>
+<p>$([int]$stats.legacyMatches+[int]$stats.webdavMatched) coincidencias históricas · $([int]$stats.uncertain) sin confirmar · $([int]$stats.mismatch) diferencias</p>
 <aside>Conserva los originales. El historial incluye pruebas sintéticas. Una coincidencia no autoriza eliminar el archivo.</aside>
 <h2>Inventario parcial</h2><table><tr><th>Unidad</th><th>Archivos</th><th>GiB lógicos</th><th>GiB de video</th></tr>$rows</table>
 <p>$([int]$inv.candidates) candidatos · $([int]$inv.possibleFiles) con tamaño y extensión repetidos. La cuota contratada de Google no se deduce de las unidades virtuales.</p>

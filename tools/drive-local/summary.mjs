@@ -1,14 +1,27 @@
-// Local stdio only. Never accepts a path, URL, credentials or action from the client.
-import { readFileSync } from 'node:fs';
-import { join } from 'node:path';
+// Private stdio. All tools read local aggregates only.
+import { readFileSync, lstatSync, realpathSync } from 'node:fs';
+import { join, parse, resolve, sep } from 'node:path';
 import { createInterface } from 'node:readline';
+import { createHash } from 'node:crypto';
+
+const views = new Map([
+ ['drive_backup_summary', ['Resumen hist贸rico sin permisos de limpieza', s=>s]],
+ ['td_health', ['Disponibilidad del diario local', ()=>({journal:'readable',telegram:'unknown',mount:'unknown'})]],
+ ['td_storage_summary', ['Bytes l贸gicos del inventario y coincidencias WebDAV', s=>({inventoryBytes:s.lastInventoryLogicalBytes, matchedBytes:s.matchedBytes})]],
+ ['td_inventory', ['脷ltimo inventario de videos locales', s=>({count:s.inventoryCount,logicalBytes:s.lastInventoryLogicalBytes})]],
+ ['td_backup_status', ['Comparaciones locales y estados sin reconciliar', s=>s]],
+ ['td_transfer_status', ['Reservas hist贸ricas del piloto, no consumo real del servidor', s=>({uploadReserved:s.uploadReserved,downloadReserved:s.downloadReserved,unresolved:s.uncertain})]],
+ ['td_pending_actions', ['Revisi贸n e intervenci贸n pendientes', s=>({requiresIndependentRecovery:s.webdavMatched+s.legacyMatches,uncertain:s.uncertain,mismatch:s.mismatch})]],
+ ['td_error_report', ['Discrepancias y resultados inciertos', s=>({mismatch:s.mismatch,uncertain:s.uncertain})]],
+]);
+
 const tool = {name:'drive_backup_summary',description:'Local audit totals only. No file names, tokens or write access. Counts are historical, not approval to delete.',
   inputSchema:{type:'object',properties:{},additionalProperties:false},
   annotations:{readOnlyHint:true,destructiveHint:false,openWorldHint:false}};
 import {statfsSync, statSync} from 'node:fs';
 const names = {
- td_search:'Buscar candidatos del inventario por categor韆 o unidad sin revelar nombres',
- td_list_files:'Candidatos del inventario local por identificador an髇imo, hasta 25',
+ td_search:'Buscar candidatos del inventario por categor铆a o unidad sin revelar nombres',
+ td_list_files:'Candidatos del inventario local por identificador an贸nimo, hasta 25',
  td_health:'Disponibilidad de la unidad y cuota local',
  td_inventory:'Metadatos agregados por unidad y tipo',
  td_storage_summary:'Espacio y consumo semanal',
@@ -32,9 +45,9 @@ function report(name,args={}){
   const rule=schema.properties[k];
   if(rule.enum?!rule.enum.includes(args[k]):!Number.isSafeInteger(args[k])||args[k]<0||args[k]>rule.maximum)throw Error();
  }
- const root=process.env.LOCALAPPDATA;
+ if(process.platform!=='win32')return views.get(name)[1](summary());
  if(schema===filters){
-  const items=JSON.parse(readFileSync(join(root,'DriveLocal','items.json'),'utf8'));
+  const items=JSON.parse(readFileSync(journalPath('items.json'),'utf8'));
   const offset=args.offset??0;
   return items.filter(x=>(!args.drive||args.drive===x.drive)&&(!args.category||args.category===x.category))
    .slice(offset,offset+25).map(({id,drive,bytes,category})=>{
@@ -49,7 +62,7 @@ function report(name,args={}){
   return {mismatch,uncertain};
  }
  if(name==='td_inventory'||name==='td_find_duplicates'||name==='td_pending_actions'||name==='td_space_report'){
-  const inv=JSON.parse(readFileSync(join(root,'DriveLocal','inventory.json'),'utf8'));
+  const inv=JSON.parse(readFileSync(journalPath('inventory.json'),'utf8'));
   const categories={};
   for(const [key,value] of Object.entries(inv.categories)){
    if(!/^[CGH]_(video|foto|audio|paquete|documento|otros)$/.test(key))throw Error();
@@ -58,38 +71,67 @@ function report(name,args={}){
   const candidates=Number(inv.candidates);
   if(name==='td_inventory')return {categories,candidates,utc:Number(inv.utc),errors:Number(inv.errors)};
   if(name==='td_find_duplicates')return {possibleFiles:Number(inv.possibleFiles),confirmed:false};
-  if(name==='td_pending_actions')return {candidates,cleanupAuthorized:false,unresolved:summary().uncertain};
+  if(name==='td_pending_actions')return {requiresIndependentRecovery:summary().legacyMatches+summary().webdavMatched,candidates,cleanupAuthorized:false,unresolved:summary().uncertain};
   const fs=statfsSync('C:/');
   return {freeBytes:fs.bavail*fs.bsize,candidates};
  }
- const b=JSON.parse(readFileSync(join(process.env.APPDATA,'com.cameronamer.telegramdrive','bandwidth.json'),'utf8'));
+ const b=JSON.parse(readFileSync(journalPath('bandwidth.json'),'utf8'));
  const usage={weekly:b.period==='weekly',limit:Number(b.limit_bytes),up:Number(b.up_bytes),down:Number(b.down_bytes)};
- if(name==='td_transfer_status')return {...usage,unresolved:summary().uncertain};
+ if(name==='td_transfer_status')return {...usage,uploadReserved:summary().uploadReserved,downloadReserved:summary().downloadReserved,unresolved:summary().uncertain};
  if(name==='td_storage_summary')return {...usage,...report('td_space_report')};
  let accessible=false;
  try{accessible=statSync('T:/').isDirectory()}catch{}
  return {accessible,weekly:usage.weekly,limit:usage.limit};
 }
 
+function journalPath(name='events.jsonl'){
+ const win=process.platform==='win32';
+ const root=win?process.env.LOCALAPPDATA:process.env.XDG_DATA_HOME;
+ if(!root||resolve(root)!==root)throw Error();
+ if(win&&(!/^C:\\[^:*?"<>|/]+$/i.test(root)||
+    root.toLowerCase()!==join(process.env.USERPROFILE,'AppData','Local').toLowerCase()))throw Error();
+ const file=name==='bandwidth.json'?join(process.env.USERPROFILE,'AppData','Roaming','com.cameronamer.telegramdrive',name):join(root,'DriveLocal',name);
+ let part=parse(file).root;
+ for(const segment of file.slice(part.length).split(sep)){
+  part=join(part,segment);
+  const stat=lstatSync(part);
+  if(stat.isSymbolicLink() || (part===file?(!stat.isFile()||stat.nlink!==1||stat.size>16777216):!stat.isDirectory()))throw Error();
+  if(realpathSync.native(part)!==part)throw Error();
+ }
+ return file;
+}
 function summary(){
-  const root = process.platform==='win32'?process.env.LOCALAPPDATA:process.env.XDG_DATA_HOME;
-  if(!root) throw Error();
-  const events = new Map();
-  for (const line of readFileSync(join(root,'DriveLocal','events.jsonl'),'utf8').split(/\r?\n/)){
-    if(!line) continue;
-    const row=JSON.parse(line);
-    if(!/^(inventory|[A-F0-9]{64})$/.test(row.id) || !Number.isSafeInteger(row.bytes) || row.bytes<0 ||
-       !['CANDIDATE','VERIFIED','MISMATCH','UNCERTAIN'].includes(row.status)) throw Error();
-    events.set(row.id,row);
+ const events = new Map();
+ const out={lastInventoryLogicalBytes:null,inventoryCount:null,legacyMatches:0,webdavMatched:0,matchedBytes:0,
+   mismatch:0,uncertain:0,uploadReserved:0,downloadReserved:0,independentRecovery:'unknown'};
+ const hash=/^[A-F0-9]{64}$/;
+ for(const line of readFileSync(journalPath(),'utf8').split(/\r?\n/)){
+  if(!line)continue;
+  const row=JSON.parse(line);
+  if(!Number.isSafeInteger(row.bytes)||row.bytes<0)throw Error();
+  if(row.id==='inventory'&&row.status==='CANDIDATE'){
+   out.lastInventoryLogicalBytes=row.bytes;
+   out.inventoryCount=Number.isSafeInteger(row.count)&&row.count>=0?row.count:null;
+   continue;
   }
-  const out={lastInventoryLogicalBytes:null,verified:0,verifiedBytes:0,mismatch:0,uncertain:0};
-  for(const {status,bytes} of events.values()){
-    if(status==='CANDIDATE') out.lastInventoryLogicalBytes=bytes;
-    if(status==='VERIFIED'){out.verified++;out.verifiedBytes+=bytes}
-    if(status==='MISMATCH')out.mismatch++;
-    if(status==='UNCERTAIN')out.uncertain++;
-  }
-  return out;
+  if(!hash.test(row.id)||!['VERIFIED','MATCHED','MISMATCH','UNCERTAIN','READING'].includes(row.status))throw Error();
+  if(row.v===2){
+   if(![row.account,row.destination,row.digest].every(x=>hash.test(x))||
+      createHash('sha256').update(row.account+'|'+row.destination).digest('hex').toUpperCase()!==row.id)throw Error();
+   if(row.status==='MATCHED'&&row.digest!==row.recovered)throw Error();
+  }else if(['MATCHED','READING'].includes(row.status))throw Error();
+  if(row.status==='UNCERTAIN')out.uploadReserved+=row.bytes;
+  if(row.status==='READING')out.downloadReserved+=row.bytes;
+  events.set(row.id,row);
+ }
+ for(const {status,bytes} of events.values()){
+  if(status==='VERIFIED')out.legacyMatches++;
+  if(status==='MATCHED'){out.webdavMatched++;out.matchedBytes+=bytes}
+  if(status==='MISMATCH')out.mismatch++;
+  if(status==='UNCERTAIN'||status==='READING')out.uncertain++;
+ }
+ if(process.platform==='win32'){out.uploadReserved+=2*1024**2;out.downloadReserved+=1700*1024**2}
+ return out;
 }
 if(process.argv.includes('--summary')){
  try{console.log(JSON.stringify(summary()))}catch{console.error('No hay un registro v谩lido.');process.exitCode=1}
@@ -102,10 +144,11 @@ if(process.argv.includes('--summary')){
   if(req.method==='initialize'){
    const v=req.params?.protocolVersion;
    res.result={protocolVersion:['2024-11-05','2025-03-26','2025-06-18','2025-11-25'].includes(v)?v:'2025-06-18',
-     capabilities:{tools:{}},serverInfo:{name:'drive-local-audit',version:'0.1.0'}};
+     capabilities:{tools:{}},serverInfo:{name:'drive-local-audit',version:'0.2.0'}};
   }else if(req.method==='ping')res.result={};
   else if(req.method==='tools/list')res.result={tools:registry};
-  else if(req.method==='tools/call' && registry.some(t=>t.name===req.params?.name)){
+  else if(req.method==='tools/call' && registry.some(t=>t.name===req.params?.name) &&
+    (req.params.arguments===undefined || (req.params.arguments && typeof req.params.arguments==='object' && !Array.isArray(req.params.arguments) && (!Object.keys(req.params.arguments).length || ['td_search','td_list_files'].includes(req.params.name))))){
    try{res.result={content:[{type:'text',text:JSON.stringify(report(req.params.name,req.params.arguments))}]}}
    catch{res.result={isError:true,content:[{type:'text',text:'Registro ausente o inv谩lido'}]}}
   }else res.error={code:-32601,message:'Operaci贸n no disponible'};
