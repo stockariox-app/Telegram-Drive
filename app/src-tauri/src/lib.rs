@@ -68,6 +68,7 @@ fn init_com_on_worker_thread() {
 pub(crate) mod atomic_fs;
 pub mod bandwidth;
 pub mod commands;
+mod native_scope;
 pub mod error_codes;
 mod external_files;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
