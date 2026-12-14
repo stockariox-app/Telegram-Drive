@@ -1,23 +1,23 @@
-# Cotejo temporal de dos laptops
+# Cotejo temporal opcional entre dos equipos
 
-## Una orden por equipo
+Este ensayo aislado no interviene en el uso normal de Telegram Drive. No transfiere archivos ni habilita al MCP. No requiere instalar paquetes. En dos consolas interactivas de Windows con Python 3.12 o 3.13, usar el mismo archivo pair_trial.py de esta revisión y arrancar juntos.
 
-Desde la carpeta que contiene **pair_trial.py** de esta misma revisión, abrir PowerShell en cada equipo. Solo se necesita ese archivo y Python 3.12 o 3.13 de Windows. No instalar nada. Tener ambas pantallas a la vista o una llamada de voz independiente. Iniciar los dos en el mismo momento.
-
-| Pantalla | Orden |
+| Equipo | PowerShell en la carpeta del archivo |
 |---|---|
-| A · emisor | `python -I -B -S .\pair_trial.py A` |
-| B · lector | `python -I -B -S .\pair_trial.py B` |
+| A emisor | `python -I -B -S .\pair_trial.py A` |
+| B lector | `python -I -B -S .\pair_trial.py B` |
 
-En el asistente, intercambiar solo el código público FICHA de cada pantalla, sin la etiqueta. Se puede transcribir mirando la otra pantalla. No hay que compartir datos de cuenta. En COTEJO, comparar A con A y B con B, incluidos los cuatro grupos de cada huella. Las dos huellas de un mismo par deben ser distintas entre sí. Si coinciden en ambas pantallas y la hora es vigente, escribir SI en las dos. Intercambiar las PRUEBAS de uso único solo en las dos consolas. El resultado válido exige OK A y OK B. Ante discrepancia cancelar con Ctrl+C. Caduca a los cinco minutos desde el primer inicio. No usar las huellas de pruebas anteriores.
+Intercambiar las FICHAS públicas. Leer la huella del equipo contrario en su pantalla o por una llamada independiente con una persona conocida. Escribir los cuatro grupos con guiones en la consola local. Nunca tomar la huella del mensaje que entrega la ficha. Comparar A con A y B con B en ambas consolas. A y B deben diferir. Intercambiar las PRUEBAS solo tras el cotejo y comprobar que el código de sesión final sea idéntico en los dos equipos. Ante dudas cancelar con Ctrl+C. Caduca en cinco minutos desde el primer inicio. El cierre descarta las claves efímeras y no deja permisos.
 
-Este procedimiento no usa el canal Telegram elegido ni altera su destino. Solo comprueba que dos procesos efímeros controlan sus respectivas claves. La comparación humana vincula las pantallas de ese momento. No acredita hardware permanente, identidad de Telegram, permisos de EVA o Jade, ni una copia recuperada. No pegar fichas o pruebas en informes, chats o repositorios. Basta informar si ambas pantallas coincidieron y si se obtuvo OK en las dos.
+Registrar por separado la revisión, el resultado local A, el resultado local B y la declaración voluntaria de la persona que comparó las dos pantallas. No guardar códigos, huellas, fichas, pruebas ni capturas. El resultado del proceso no demuestra presencia humana, identidad permanente de hardware ni autorización en Telegram.
 
-## Evidencia reproducible y alcance
+## Evidencia de laboratorio
 
-El programa no admite ejecución sin rol explícito y opciones de aislamiento. Usa ECDH P-256 de Windows CNG con claves nuevas en memoria, exporta solo el punto público y calcula confirmaciones HMAC diferenciadas por rol sobre la pareja ordenada. No lee perfiles, accede a red ni escribe credenciales. No instala un servicio ni registra confianza en la aplicación. Las pruebas usan dos procesos en el mismo Windows y automatizan la comparación exclusivamente en datos de ensayo.
+En A pasaron siete casos de `python -I -B -S pair_trial_test.py -v`. Dos procesos de laboratorio coincidieron. Se rechazaron redirección en la ceremonia, SI o huella incorrecta, cancelación, caducidad en espera, reflexión o cruce de modos y reutilización de huella o prueba. La ceremonia comprueba las tres consolas de Windows antes de generar claves. El laboratorio usa un dominio y roles distintos. El desafío incluye los puntos públicos efímeros P-256 de ambos procesos, roles, fechas y vencimiento. Sin conexión a Telegram ni intervención en la app instalada.
 
-Con python -I -B -S pair_trial_test.py pasaron cinco casos. Dos procesos distintos completaron las confirmaciones. Se rechazaron entradas sin rol o adicionales, reflexión de rol, negativa humana, reflexión de prueba, fichas vencidas, futuras y malformadas. Falta el cotejo presencial en las dos laptops. Ningún identificador productivo se incluyó en las pruebas.
+| Resultado físico A | Resultado físico B | Confirmación humana independiente |
+|---|---|---|
+| Pendiente | Pendiente | Sin registrar |
 
 ## Recibos históricos
 
