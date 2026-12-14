@@ -67,9 +67,10 @@ class Scope:
         with self._lock:
             self._revoked = True
 
-    def authorize(self):
+    def authorize(self, *, deadline=None):
         with self._lock:
-            if self._revoked or time.monotonic() >= self._expires:
+            limit = self._expires if deadline is None else min(self._expires, deadline)
+            if self._revoked or time.monotonic() >= limit:
                 raise PermissionError
 
     def query(self, name, args):
@@ -82,7 +83,11 @@ class Scope:
         try:
             if self._engine.current(b) is not True:
                 raise PermissionError
+            # current() may have blocked while the grant was revoked or expired.
+            # The host still owns cancellation of work already in flight.
+            self.authorize(deadline=deadline)
             reply = self._engine.inspect(request)
+            self.authorize(deadline=deadline)
             if (type(reply) is not Evidence or type(reply.probe) is not Probe
                     or type(reply.probe.binding) is not Binding
                     or type(reply.probe.binding.generation) is not int
@@ -92,12 +97,12 @@ class Scope:
                         reply.live_owner_matches, reply.exact_channel_matches,
                         reply.private_channel, reply.full_audience_visible,
                         reply.exact_audience_matches))
-                    or self._engine.current(b) is not True or time.monotonic() >= deadline):
+                    or self._engine.current(b) is not True):
                 raise PermissionError
+            self.authorize(deadline=deadline)
         except Exception:
             self.revoke()
             raise PermissionError from None
-        self.authorize()
         return dict(role=b.role.value, policy_matches=True, source="candidate_provider",
                     production_verified=False, can_execute=False, backup_verified=False,
                     removal_authorized=False)
