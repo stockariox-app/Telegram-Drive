@@ -102,7 +102,7 @@ pub(crate) async fn pristine(
 
 // A pre-existing, partial or dangling journal slot is not an invitation to retry.
 // Look for both roles so swapping role labels cannot erase a previous attempt.
-fn slots_clear(root: &Path) -> Result<bool, ()> {
+pub(crate) fn slots_clear(root: &Path) -> Result<bool, ()> {
     for role in ["copy", "restore"] {
         for suffix in ["intent", "observed", "saved", "receipt"] {
             if !absent(&root.join(format!("v01-{role}.{suffix}")))? {
@@ -110,7 +110,7 @@ fn slots_clear(root: &Path) -> Result<bool, ()> {
             }
         }
     }
-    absent(&root.join("v01-reader.consumed"))
+    Ok(absent(&root.join("v01-reader.consumed"))? && absent(&root.join("v01-control.intent"))?)
 }
 
 fn absent(path: &Path) -> Result<bool, ()> {

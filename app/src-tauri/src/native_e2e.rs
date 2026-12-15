@@ -1599,6 +1599,10 @@ impl Driver {
     async fn dispatch(&mut self, request: Value) -> Result<Value, String> {
         let command = text(&request, "command")?.to_owned();
         #[cfg(all(windows, desktop))]
+        if matches!(command.as_str(), "v01_control_encode" | "v01_control_open") {
+            return crate::v01_host::issuer::control::fixture::run(&request);
+        }
+        #[cfg(all(windows, desktop))]
         if matches!(command.as_str(), "v01_queue_history" | "v01_queue_saved") {
             if request != json!({"command":command}) {
                 return Err("Fixed queue fixture only".into());

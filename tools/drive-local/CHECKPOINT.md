@@ -37,3 +37,7 @@ En el registro actual td_live_scope respondió verified_build_required. El descu
 ## 14 de diciembre de 2026 · Segundo corte de integración
 
 A conserva el ejecutable original. El registro de consulta td-drive-live ya utiliza el paquete ba1600a de ocho herramientas. Disponible en C al corte 25.373.958.144 B. B confirmó tres pruebas de cuota en 62240e3 e inició a las 21:25 de Chile la compilación de a0432fb con frontend, sin empaquetado, tras verificar las dependencias. No sustituir ninguna instalación con artefactos de desarrollo. Ver [distribución](DRIVE-LIVE.md) y [cambios de concesión y recuperación](V01-GRANT.md) en la rama de trabajo separada. No se enviaron ni retiraron videos.
+
+## 14 de diciembre de 2026 · Coordinación de V01
+
+En codex/v01-grant se conservan la fila de recuperación y su bloqueo de reenvío (3c22a27), el cotejo local y la privacidad de 04 y 05 (b0bdc4e), y el [enlace interno cifrado](V01-GRANT.md). Aprobada la finalidad de ambos canales, todavía sin verificación de los dos equipos. El último control de B a las 21:50 registró compilación activa de a0432fb en codex/drive-live-stdio, 116 archivos del frontend y ninguna huella final de ejecutable. A las 22:08 en A quedaban 25.402.986.496 B libres. Las dos pruebas de consola redirigida y 17 rechazos del diálogo ficticio pasaron en A. Ninguna copia o retirada. Ningún instalador, activación de red o modificación de main.

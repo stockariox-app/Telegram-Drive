@@ -1,6 +1,8 @@
 //! In-process issuance only. This is NOT a deserialization or MCP boundary.
 //! Neither the discovery request nor possession of a channel name can construct
 //! the independent, reviewed pins and local role required here.
+#[path = "v01_control.rs"]
+pub(crate) mod control;
 #[path = "v01_hosts.rs"]
 pub(crate) mod hosts;
 use super::{
@@ -167,7 +169,7 @@ pub(crate) struct Session {
 impl Session {
     // Caller supplies trusted host objects only, never a client-selected path.
     // On B require an unbound restore until A's publication is verified.
-    pub(crate) async fn issue(
+    async fn issue(
         app: tauri::AppHandle, hosts: hosts::Hosts, review: Reviewed, job: Job,
     ) -> Result<Self, ()> {
         let tick = Instant::now();
@@ -285,7 +287,7 @@ impl Session {
     }
 
     // Only fixed-format readiness statements, never caller-supplied signing bytes.
-    pub(crate) fn offer(&self, w: Window) -> Result<[u8; 64], ()> {
+    fn offer(&self, w: Window) -> Result<[u8; 64], ()> {
         self.with_approval(|a| {
             self.trust.grant.resources(a, false)?;
             let body = self.body(a, w)?;
@@ -328,7 +330,7 @@ impl Session {
 
     // A accepts upload windows; B accepts restore windows bound to A's exact
     // signed publication. A continues to need fresh windows for reconciliation.
-    pub(crate) fn accept(&self, w: Window, remote: [u8; 64]) -> Result<(), ()> {
+    fn accept(&self, w: Window, remote: [u8; 64]) -> Result<(), ()> {
         let tick = Instant::now();
         // Reject an unauthenticated window before it can advance a signing slot.
         self.with_approval(|a| {
@@ -370,7 +372,7 @@ impl Session {
         })
     }
 
-    pub(crate) async fn execute(&self) -> Result<pair::Receipt, ()> {
+    async fn execute(&self) -> Result<pair::Receipt, ()> {
         let a = {
             let mut slot = self.draft.lock().map_err(|_| ())?;
             let mut a = slot.take().ok_or(())?;
@@ -407,7 +409,7 @@ impl Session {
         })
     }
 
-    pub(crate) async fn reconcile(&self, signature: Option<[u8; 64]>) -> Result<ReceiptState, ()> {
+    async fn reconcile(&self, signature: Option<[u8; 64]>) -> Result<ReceiptState, ()> {
         pair::reconcile(&self.app, self.active.get().ok_or(())?, signature).await
     }
 
