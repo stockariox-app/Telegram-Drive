@@ -1599,15 +1599,22 @@ impl Driver {
     async fn dispatch(&mut self, request: Value) -> Result<Value, String> {
         let command = text(&request, "command")?.to_owned();
         #[cfg(all(windows, desktop))]
-        if command == "v01_queue_history" {
-            if request != json!({"command":"v01_queue_history"}) {
+        if matches!(command.as_str(), "v01_queue_history" | "v01_queue_saved") {
+            if request != json!({"command":command}) {
                 return Err("Fixed queue fixture only".into());
             }
+            let expected = (command == "v01_queue_saved").then(|| crate::transfer_engine::V01Read {
+                operation: uuid::Uuid::from_u128(0x10000000_0000_4000_8000_000000000001),
+                folder: 7,
+                message: 8,
+                size: 17,
+                destination: r"C:\fixture\V01-once\content.bin".into(),
+            });
             let state = self.transfer_retry()?;
             if !state.active.is_empty() || !state.pending.is_empty() || !state.prompt_tokens.is_empty() {
                 return Ok(json!(false));
             }
-            return Ok(json!(state.store.v01_history_matches(101, state.jobs.clone()).await?));
+            return Ok(json!(state.store.v01_history_matches(101, state.jobs.clone(), expected).await?));
         }
         #[cfg(all(windows, desktop))]
         if command == "v01_history" {

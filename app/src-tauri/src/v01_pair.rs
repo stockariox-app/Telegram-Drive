@@ -48,6 +48,19 @@ pub(super) fn now() -> Result<u64, ()> {
         .as_millis().try_into().map_err(|_| ())
 }
 
+// Only this module constructs a typed signing payload, after checking the
+// observed publication or the measured restore. Never sign IPC bytes.
+pub(super) struct CheckedResult(Vec<u8>);
+
+impl CheckedResult {
+    pub(super) fn bytes(&self) -> &[u8] { &self.0 }
+}
+
+pub(crate) enum Receipt {
+    Published(super::issuer::Publication),
+    Restored([u8; 64]),
+}
+
 impl Trust {
     pub(super) fn bind(&self, a: &Approval) -> Result<[u8;32], ()> {
         let (local, other) = match self.local {
@@ -90,11 +103,11 @@ impl Trust {
         Ok(hash.finalize().into())
     }
 
-    pub(super) fn seal(&self, a: &Approval, result: &serde_json::Value) -> Result<Vec<u8>, ()> {
+    pub(super) fn seal(&self, a: &Approval, result: &serde_json::Value) -> Result<([u8; 64], Receipt), ()> {
         a.current()?;
         let message = i32::try_from(result["message"].as_i64().ok_or(())?).map_err(|_| ())?;
         let document = result["document"].as_i64().ok_or(())?;
-        if message <= 0 || document <= 0 { return Err(()); }
+        if message <= 0 || document <= 0 || result["operation"] != a.operation.to_string() { return Err(()); }
         let plan = self.bind(a)?;
         let (key, bytes) = match &a.job {
             Job::Copy { .. } => {
@@ -116,10 +129,17 @@ impl Trust {
                 (&self.reader, body)
             }
         };
-        let signature = self.grant.sign_result(a, &bytes)?;
-        check(key, &bytes, &signature)?;
+        let checked = CheckedResult(bytes);
+        let signature = self.grant.sign_result(a, &checked)?;
+        check(key, checked.bytes(), &signature)?;
         a.current()?;
-        Ok(signature.to_vec())
+        let receipt = match &a.job {
+            Job::Copy { .. } => Receipt::Published(super::issuer::Publication {
+                message, document, signature,
+            }),
+            Job::Restore { .. } => Receipt::Restored(signature),
+        };
+        Ok((signature, receipt))
     }
 
     pub(super) fn authorize(&self, a: &Approval) -> Result<Instant, ()> {
@@ -136,7 +156,13 @@ impl Trust {
         body.extend(proof.issued_ms.to_be_bytes());
         body.extend(proof.until_ms.to_be_bytes());
         match (&a.job, proof.publication) {
-            (Job::Copy { .. }, None) => body.push(0),
+            (Job::Copy { .. }, None) if self.grant.publication.get().is_none() => body.push(0),
+            (Job::Copy { .. }, Some(signature)) => {
+                let recorded = self.grant.publication.get().ok_or(())?;
+                if recorded.signature != signature { return Err(()); }
+                body.push(1);
+                body.extend(signature);
+            }
             (Job::Restore {message,document,..}, Some(signature)) => {
                 let mut exact = b"TD460/published/v1".to_vec();
                 exact.extend(plan);
@@ -160,7 +186,7 @@ impl Trust {
 }
 
 // Only this entry may call the production host. No registration or fallback.
-pub(super) async fn dispatch(app: tauri::AppHandle, a: std::sync::Arc<Approval>) -> Result<(), ()> {
+pub(super) async fn dispatch(app: tauri::AppHandle, a: std::sync::Arc<Approval>) -> Result<Receipt, ()> {
     let pair = app.try_state::<std::sync::Arc<Trust>>().ok_or(())?;
     let exe = std::env::current_exe().map_err(|_| ())?;
     let held = super::freeze(&exe, false)?;
@@ -304,6 +330,9 @@ pub(crate) async fn reconcile(
 ) -> Result<ReceiptState, ()> {
     use grammers_client::types::{Media, Peer};
     let _exclusive = super::ACCESS.try_write().map_err(|_| ())?;
+    if reader.is_some() && a.trust.as_ref().ok_or(())?.grant.publication.get().is_none() {
+        return Err(());
+    }
     let trust = app.try_state::<std::sync::Arc<Trust>>().ok_or(())?;
     if trust.local != Role::Sender || !matches!(&a.job, Job::Copy { .. })
         || !std::sync::Arc::ptr_eq(trust.inner(), a.trust.as_ref().ok_or(())?) { return Err(()); }

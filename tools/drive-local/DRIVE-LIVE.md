@@ -8,13 +8,16 @@ En A quedó registrado un servidor adicional de consulta por stdio, td-drive-liv
 |---|---|---|
 | td_live_folders | {} | Presencia de las 13 carpetas conocidas en el montaje |
 | td_live_files | {"folder":"05"} | Referencia opaca por sesión, tamaño y clase por extensión |
+| td_live_search | {"folder":"05","category":"video"} | Filtro por clase de extensión |
+| td_live_metadata | ref de la misma sesión | Revalidación de ficha sin leer contenido |
+| td_organize_preview | {"folder":"05"} | Vista previa de organización sin cambios |
 | td_live_analysis | {"folder":"05"} | Agrupación y coincidencias de tamaño para revisión |
 | td_live_videos | {} | Solo A. Metadatos de la lista privada y alternativas de espacio |
 | td_live_scope | {} | Estado de la interfaz nativa optativa. Devuelve verified_build_required si falta la huella de distribución revisada |
 
 La vista montada puede omitir TDMP1, cifrados e historial. No usarla para demostrar ausencia de intentos, identificar audiencia o autorizar retiros. Hasta 1000 elementos por directorio, primer nivel, sin nombres, rutas, contenido ni consultas de shell. Las referencias expiran con el proceso.
 
-Registro independiente y optativo desde este directorio en Windows para un perfil aprobado. En A ya existe. En B verificar primero compatibilidad de Python aislado y Codex CLI. Elegir un solo rol por equipo. El script usa un conjunto fijo de nueve archivos del árbol 6caea421, revisado para lectura. Se detiene ante conflicto, sin reemplazar otro registro. El registro no habilita la aplicación nativa. Para revocar, cerrar clientes de ese perfil y ejecutar `codex mcp remove td-drive-live`.
+Registro independiente y optativo desde este directorio en Windows para un perfil aprobado. En A ya existe. En B verificar primero compatibilidad de Python aislado y Codex CLI. Elegir un solo rol por equipo. El script usa un conjunto fijo de nueve archivos del árbol ba1600a, revisado para lectura. Se detiene ante conflicto. La opción -UpgradeReadOnly solo acepta la entrada anterior exacta de 6caea421 sin huella de distribución y con el mismo rol, ejecutable y argumentos. El registro no habilita la aplicación nativa. Para revocar, cerrar clientes de ese perfil y ejecutar `codex mcp remove td-drive-live`.
 
 ```powershell
 .\Register-DriveLive.ps1 -Role reader

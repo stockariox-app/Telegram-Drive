@@ -1,11 +1,11 @@
 # Run in the reviewed checkout. Add a separate, read-only profile entry only.
-param([Parameter(Mandatory)][ValidateSet('sender','reader')][string]$Role)
+param([Parameter(Mandatory)][ValidateSet('sender','reader')][string]$Role,[switch]$UpgradeReadOnly)
 $ErrorActionPreference='Stop'
 if($HOME -notmatch '^C:\\' -or ($env:CODEX_HOME -and $env:CODEX_HOME -notmatch '^C:\\')){
     throw 'Fixed system profile required'
 }
 $role=$Role.ToLowerInvariant()
-$rev='6caea421a8a8290e2638eec462a265a592be8e1f'
+$rev='ba1600a683fe918f91c4ef5858229f90099f616f'
 $name='td-drive-live'
 $python=(Get-Command python.exe -CommandType Application | Select-Object -First 1).Source
 $codex=(Get-Command codex.cmd -CommandType Application | Select-Object -First 1).Source
@@ -20,7 +20,7 @@ function Assert-DriveLivePath([string]$Path) {
     }
 }
 foreach($path in @($PSScriptRoot,$python,$codex,$config)){Assert-DriveLivePath $path}
-$dest=Join-Path $HOME 'td-drive-live-6caea42'
+$dest=Join-Path $HOME 'td-drive-live-ba1600a'
 Assert-DriveLivePath $HOME
 if(![IO.Directory]::Exists($dest)){[void][IO.Directory]::CreateDirectory($dest)}
 Assert-DriveLivePath $dest
@@ -61,11 +61,34 @@ function Confirm-DriveLiveRecord($record){
             ($record.transport.args -join '|') -ceq ($argvList -join '|'))
 }
 $previous=Get-DriveLiveRecord
-if($previous -and !(Confirm-DriveLiveRecord $previous)){throw 'Registration conflict'}
-if(!$previous){
-    if(Select-String -LiteralPath $config -SimpleMatch $name -Quiet){throw 'Existing entry'}
+$oldServer=Join-Path $HOME 'td-drive-live-6caea42\drive_live.py'
+function Test-PreviousLiveRecord($record) {
+    if(!$record -or !$record.enabled -or $record.transport.type -cne 'stdio' -or
+       $record.transport.command -cne $python -or
+       ($record.transport.args -join '|') -cne "-I|-B|-S|$oldServer|$role"){return $false}
+    foreach($attr in $record.PSObject.Properties){
+        if($attr.Name -notin 'name','enabled','transport' -and $null -ne $attr.Value){return $false}
+    }
+    foreach($attr in $record.transport.PSObject.Properties){
+        if($attr.Name -notin 'type','command','args' -and $null -ne $attr.Value -and $attr.Value.Count){return $false}
+    }
+    return $true
+}
+$changed=$previous -and !(Confirm-DriveLiveRecord $previous)
+if($changed){
+    if(!$UpgradeReadOnly -or !(Test-PreviousLiveRecord $previous)){throw 'Registration conflict'}
+    Assert-DriveLivePath $oldServer
+    if(Test-Path -LiteralPath (Join-Path $HOME 'td-drive-live-6caea42\reviewed-image.sha256')){
+        throw 'Previous native trust requires review'
+    }
+}
+if(!$previous -or $changed){
+    $before=(Get-FileHash -LiteralPath $config).Hash
+    if(!$previous -and (Select-String -LiteralPath $config -SimpleMatch $name -Quiet)){throw 'Existing entry'}
     & $python -I -B -S (Join-Path $dest 'drive_live_e2e.py')
     if($LASTEXITCODE){throw 'Stdio failed'}
+    if($changed -and !(Test-PreviousLiveRecord (Get-DriveLiveRecord))){throw 'Registration changed'}
+    if((Get-FileHash -LiteralPath $config).Hash -cne $before){throw 'Profile changed'}
     & $codex mcp add $name -- $python @argvList
     if($LASTEXITCODE){throw 'Registration failed'}
 }

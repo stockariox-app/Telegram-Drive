@@ -83,7 +83,7 @@ def run():
     _require(status["weekly_1024"])
     check_file(folder / "previous" / "app.exe", BASELINE)
     check_file(exe, expected)
-    package = home / "td-drive-live-6caea42"
+    package = home / "td-drive-live-ba1600a"
     k = _dll("kernel32")
     _regular(k, package / "native_link.py")
     _regular(k, Path(__file__).with_name("pair_scope.py"))

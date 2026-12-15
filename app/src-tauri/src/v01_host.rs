@@ -283,10 +283,16 @@ pub(crate) fn current_stream() -> Result<(), String> {
 }
 
 async fn clean_destination(app: &tauri::AppHandle, a: &Approval) -> Result<(), ()> {
+    check_destination(app, a, None).await
+}
+
+async fn check_destination(
+    app: &tauri::AppHandle, a: &Approval, saved: Option<crate::transfer_engine::V01Read>,
+) -> Result<(), ()> {
     let state = app.state::<TelegramState>();
     a.scope(&state).await?;
     let queue = app.state::<Arc<crate::transfer_engine::TransferEngine>>();
-    if !queue.v01_quiescent_history(a.owner).await.map_err(|_| ())? { return Err(()); }
+    if !queue.v01_queue_snapshot(a.owner, saved.clone()).await.map_err(|_| ())? { return Err(()); }
     let client = state.client.lock().await.as_ref().cloned().ok_or(())?;
     let peer = state.peer_cache.read().await.get(&a.channel).cloned().ok_or(())?;
     if !matches!(&peer, Peer::Channel(c) if c.raw.id == a.channel) { return Err(()); }
@@ -311,6 +317,9 @@ async fn clean_destination(app: &tauri::AppHandle, a: &Approval) -> Result<(), (
             && matches!(m.media(), Some(Media::Document(d))
                 if d.id() == *document && d.size() as u64 == a.size) => (),
         _ => return Err(()),
+    }
+    if saved.is_some() && !queue.v01_queue_snapshot(a.owner, saved).await.map_err(|_| ())? {
+        return Err(());
     }
     a.current()?;
     Ok(())
@@ -386,7 +395,7 @@ pub(crate) fn other_sender() -> Result<Option<tokio::sync::RwLockReadGuard<'stat
     ACCESS.try_read().map(Some).map_err(|_| "V01 reserved".into())
 }
 
-async fn run(app: tauri::AppHandle, a: Arc<Approval>) -> Result<(), ()> {
+async fn run(app: tauri::AppHandle, a: Arc<Approval>) -> Result<pair::Receipt, ()> {
     if cfg!(any(debug_assertions, feature = "native-e2e")) || active() { return Err(()); }
     let _exclusive = ACCESS.try_write().map_err(|_| ())?;
     a.current()?;
@@ -503,13 +512,18 @@ async fn run(app: tauri::AppHandle, a: Arc<Approval>) -> Result<(), ()> {
                 let (_stop, stopped) = tokio::sync::watch::channel(false);
                 a.current()?;
                 READER.set(Arc::downgrade(&gate)).map_err(|_| ())?;
-                let job = queue.inner().run_supervised(req, stopped).await.map_err(|_| ())?;
+                let expected = crate::transfer_engine::V01Read {
+                    operation: a.operation, folder: a.channel, message: *message,
+                    size: a.size, destination: target.clone(),
+                };
+                let job = queue.inner().run_v01_retained(req, stopped).await.map_err(|_| ())?;
                 if job.status != TransferStatus::Completed || job.persistence_pending
                     || job.origin.as_deref() != Some(ORIGIN)
                     || job.owner_id != Some(a.owner.to_string())
                     || job.download_outcome != Some(DownloadOutcome::Saved)
                     || job.save_path.as_deref() != Some(target.as_str())
-                    || !queue.v01_quiescent_history(a.owner).await.map_err(|_| ())? { return Err(()); }
+                    || !queue.v01_queue_snapshot(a.owner, Some(expected.clone())).await.map_err(|_| ())?
+                { return Err(()); }
                 a.current()?;
                 let output = freeze(&path, false)?;
                 let f = output.last().ok_or(())?;
@@ -522,7 +536,7 @@ async fn run(app: tauri::AppHandle, a: Arc<Approval>) -> Result<(), ()> {
                     || job.transferred_bytes != size || job.total_bytes != size
                 { return Err(()); }
                 if actual != a.digest || size != a.size { return Err(()); }
-                clean_destination(&app, &a).await?;
+                check_destination(&app, &a, Some(expected)).await?;
                 locked_output = Some(output);
                 Ok(serde_json::json!({"operation":tid,"message":message,"document":document,
                     "stage":"reader_digest","identity":identity,"sha256":actual,"size":size,"challenge":a.challenge}))
@@ -542,10 +556,11 @@ async fn run(app: tauri::AppHandle, a: Arc<Approval>) -> Result<(), ()> {
         value = transfer => value?,
     };
     a.current()?;
-    let signature = a.trust.as_ref().ok_or(())?.seal(&a, &result)?;
-    let sealed = serde_json::json!({"result":result,"signature":signature,"plan":gate.plan_hash});
+    let (signature, export) = a.trust.as_ref().ok_or(())?.seal(&a, &result)?;
+    let sealed = serde_json::json!({"result":result,"signature":signature.as_slice(),"plan":gate.plan_hash});
     record(&receipt, sealed.to_string().as_bytes())?;
     drop(locked_output);
     drop(held);
-    Ok(())
+    a.current()?;
+    Ok(export)
 }

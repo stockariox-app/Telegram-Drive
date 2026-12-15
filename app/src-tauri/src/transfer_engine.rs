@@ -217,6 +217,10 @@ pub struct TransferJob {
 }
 
 impl TransferJob {
+    fn retained_reader(&self) -> bool {
+        self.origin.as_deref() == Some("v01-supervised-reader")
+    }
+
     pub(crate) fn apply_success(&mut self, response: &str) {
         if self.direction == TransferDirection::Upload {
             let Some(message_id) = response.parse::<i32>().ok().filter(|id| *id > 0) else {
@@ -325,6 +329,35 @@ pub(crate) struct TransferStore {
     connection: Arc<Mutex<sqlite::Connection>>,
 }
 
+#[cfg(all(windows, desktop))]
+#[derive(Clone)]
+pub(crate) struct V01Read {
+    pub operation: uuid::Uuid,
+    pub folder: i64,
+    pub message: i32,
+    pub size: u64,
+    pub destination: String,
+}
+
+#[cfg(all(windows, desktop))]
+impl V01Read {
+    fn matches(&self, job: &TransferJob) -> bool {
+        !self.operation.is_nil() && job.id == self.operation.to_string()
+            && job.retained_reader() && job.folder_id == Some(self.folder)
+            && job.message_id == Some(self.message) && job.total_bytes == self.size
+            && self.destination.starts_with("C:\\")
+            && self.destination.ends_with(r"\V01-once\content.bin")
+            && job.save_path.as_ref() == Some(&self.destination)
+            && job.filename == "content.bin" && job.collision_policy == DownloadCollisionPolicy::Skip
+            && job.direction == TransferDirection::Download && job.kind == TransferKind::Download
+            && job.download_outcome == Some(DownloadOutcome::Saved)
+            && job.path.is_none() && job.publication_random_id.is_none()
+            && job.publication_proof.is_none() && job.protection_mode.is_none()
+            && job.protect_metadata.is_none() && job.video_upload_mode.is_none()
+            && job.video_filename_caption.is_none() && job.dedup_mode.is_none()
+    }
+}
+
 impl TransferStore {
     /// Queue classification only. This does not prove remote data availability,
     /// replace the one-shot journal check or authorize another publication.
@@ -333,12 +366,14 @@ impl TransferStore {
         &self,
         owner: i64,
         mut jobs: HashMap<String, TransferJob>,
+        expected: Option<V01Read>,
     ) -> Result<bool, String> {
         if owner <= 0 {
             return Ok(false);
         }
         let owner = owner.to_string();
         crate::db::with_connection(self.connection.clone(), move |db| {
+            let mut matched = false;
             let mut publications = std::collections::HashSet::new();
             // A single SQLite snapshot must agree on the index columns AND
             // the entire canonical persisted payload, without a tombstone.
@@ -355,7 +390,7 @@ impl TransferStore {
                 let Some(job) = jobs.remove(&id) else { return Ok(false) };
                 if job.id != id || id.trim().is_empty() || id.to_ascii_lowercase().starts_with("v01")
                     || job.owner_id.as_deref() != Some(owner.as_str())
-                    || job.origin.is_some() || job.sync_path.is_some()
+                    || job.sync_path.is_some()
                     || job.status != TransferStatus::Completed || job.persistence_pending
                     || job.retry_at.is_some() || job.network_retries != 0
                     || job.error.is_some() || job.error_category.is_some()
@@ -373,6 +408,19 @@ impl TransferStore {
                     || number(6)? != job.created_at || number(7)? != job.updated_at
                     || number(8)? != 0
                 {
+                    return Ok(false);
+                }
+                if job.retained_reader() {
+                    if matched || !expected.as_ref().is_some_and(|pin| pin.matches(&job)) {
+                        return Ok(false);
+                    }
+                    matched = true;
+                    continue;
+                }
+                if job.origin.is_some() || expected.as_ref().is_some_and(|pin| {
+                    job.id == pin.operation.to_string()
+                        || (job.folder_id == Some(pin.folder) && job.message_id == Some(pin.message))
+                }) {
                     return Ok(false);
                 }
                 let ordinary = |path: &str| !path.trim().is_empty()
@@ -394,7 +442,7 @@ impl TransferStore {
                     _ => return Ok(false),
                 }
             }
-            Ok(jobs.is_empty())
+            Ok(jobs.is_empty() && matched == expected.is_some())
         }).await
     }
 
@@ -411,7 +459,8 @@ impl TransferStore {
         // A supervised transfer belongs to an operation that ended with the
         // previous process. Its supervisor plans the work again; a leftover
         // record must not run, or be resumed by hand, without it.
-        for orphan in jobs.iter().filter(|job| job.origin.is_some()) {
+        // The one-shot reader's row is evidence. Persist it even if interrupted.
+        for orphan in jobs.iter().filter(|job| job.origin.is_some() && !job.retained_reader()) {
             let mut remove = connection
                 .prepare("DELETE FROM transfer_jobs WHERE id = ?")
                 .map_err(|error| error.to_string())?;
@@ -420,7 +469,7 @@ impl TransferStore {
                 .map_err(|error| error.to_string())?;
             remove.next().map_err(|error| error.to_string())?;
         }
-        jobs.retain(|job| job.origin.is_none());
+        jobs.retain(|job| job.origin.is_none() || job.retained_reader());
         for job in &mut jobs {
             if recover_after_restart(job) {
                 Self::upsert_on(&connection, job)?;
@@ -635,6 +684,19 @@ fn u64_to_i64(value: u64) -> Result<i64, String> {
 }
 
 fn recover_after_restart(job: &mut TransferJob) -> bool {
+    if job.retained_reader() {
+        if job.status.is_terminal() || job.status == TransferStatus::Paused {
+            return false;
+        }
+        job.status = TransferStatus::Paused;
+        job.error = Some("V01 requires reconciliation".into());
+        job.error_category = Some(TransferErrorCategory::Interrupted);
+        job.retry_at = None;
+        job.speed_bytes_per_sec = 0;
+        job.revision = job.revision.saturating_add(1);
+        job.updated_at = now_millis();
+        return true;
+    }
     if job.status.is_active()
         || (job.owner_id.is_none()
             && !job.status.is_terminal()
@@ -835,6 +897,8 @@ impl TransferLimits {
 }
 
 pub struct TransferEngine {
+    #[cfg(all(windows, desktop))]
+    v01_reader: std::sync::OnceLock<(String, tokio::sync::watch::Receiver<()>)>,
     app: AppHandle,
     store: TransferStore,
     jobs: RwLock<HashMap<String, TransferJob>>,
@@ -916,6 +980,8 @@ impl TransferEngine {
         }
 
         Ok(Arc::new(Self {
+            #[cfg(all(windows, desktop))]
+            v01_reader: std::sync::OnceLock::new(),
             app,
             store,
             jobs: RwLock::new(jobs),
@@ -1123,6 +1189,28 @@ impl TransferEngine {
         self.changes.notify_waiters();
     }
 
+    // Unlike sync jobs, a V01 reader is never withdrawn. Losing this future
+    // closes the only sender, stopping the worker and preventing a late start.
+    #[cfg(all(windows, desktop))]
+    pub(crate) async fn run_v01_retained(
+        self: &Arc<Self>,
+        request: TransferEnqueueRequest,
+        mut stop: tokio::sync::watch::Receiver<bool>,
+    ) -> Result<TransferJob, String> {
+        if !crate::v01_host::active() || request.origin.as_deref() != Some(crate::v01_host::ORIGIN)
+            || request.kind != TransferKind::Download || request.direction != TransferDirection::Download
+            || request.collision_policy != DownloadCollisionPolicy::Skip
+            || self.jobs.read().await.contains_key(&request.id)
+        {
+            return Err("V01 reader refused".into());
+        }
+        let id = request.id.clone();
+        let (_alive, end) = tokio::sync::watch::channel(());
+        self.v01_reader.set((id.clone(), end)).map_err(|_| "V01 reader already reserved")?;
+        self.enqueue_many(vec![request]).await?;
+        self.wait_settled(&id, &mut stop).await
+    }
+
     /// Run one transfer on behalf of another part of the application and wait
     /// for it to settle. It shares the queue's limits, retries, cooldowns and
     /// progress reporting, and can be paused or cancelled like any other.
@@ -1228,6 +1316,9 @@ impl TransferEngine {
             }
             let was_active = self.active.lock().await.contains_key(id);
             let mut jobs = self.jobs.write().await;
+            if jobs.get(id).is_some_and(TransferJob::retained_reader) {
+                return;
+            }
             if jobs.remove(id).is_some() {
                 if let Err(error) = self.store.delete_many(&[id.to_string()]).await {
                     log::warn!("Could not remove supervised transfer {id}: {error}");
@@ -1660,7 +1751,16 @@ impl TransferEngine {
                     );
                     #[cfg(all(windows, desktop))]
                     if job.origin.as_deref() == Some(crate::v01_host::ORIGIN) {
-                        return crate::v01_host::supervised(&job, read).await;
+                        let (id, end) = self.v01_reader.get().ok_or("V01 reader detached")?;
+                        if id != &job.id {
+                            return Err("V01 reader mismatch".into());
+                        }
+                        let mut end = end.clone();
+                        return tokio::select! {
+                            biased;
+                            _ = end.changed() => Err("V01 reader detached".into()),
+                            outcome = crate::v01_host::supervised(&job, read) => outcome,
+                        };
                     }
                     read.await
                 }
@@ -1959,6 +2059,9 @@ impl TransferEngine {
         if job.owner_id.as_deref() != Some(account.owner.to_string().as_str()) {
             return Err("ACCOUNT_CHANGED: Transfer is not owned by this account".into());
         }
+        if job.retained_reader() && matches!(action, TransferAction::Retry | TransferAction::Resume) {
+            return Err("V01 requires reconciliation".into());
+        }
         let pending_result = self.pending_commits.lock().await.get(id).cloned();
         if let Some(mut pending) = pending_result {
             pending.revision = job.revision.saturating_add(1);
@@ -2067,6 +2170,7 @@ impl TransferEngine {
             .filter(|job| {
                 job.owner_id.as_deref() == Some(owner.as_str())
                     && !job.persistence_pending
+                    && !job.retained_reader()
                     && job.direction == direction
                     && (job.status == TransferStatus::Completed
                         || (include_failed_and_cancelled
@@ -2141,6 +2245,13 @@ impl TransferEngine {
 
     #[cfg(all(windows, desktop))]
     pub(crate) async fn v01_quiescent_history(&self, owner: i64) -> Result<bool, String> {
+        self.v01_queue_snapshot(owner, None).await
+    }
+
+    #[cfg(all(windows, desktop))]
+    pub(crate) async fn v01_queue_snapshot(
+        &self, owner: i64, expected: Option<V01Read>,
+    ) -> Result<bool, String> {
         let _mutation = self.mutation_lock.lock().await;
         if owner <= 0 || self.shutting_down.load(Ordering::Acquire) {
             return Ok(false);
@@ -2158,7 +2269,7 @@ impl TransferEngine {
         // Writers (including profile switches) take mutation_lock first.
         // Do not carry any job, token or active-map guards into SQLite I/O.
         let jobs = self.jobs.read().await.clone();
-        let matches = self.store.v01_history_matches(owner, jobs).await?;
+        let matches = self.store.v01_history_matches(owner, jobs, expected).await?;
         account.validate()?;
         Ok(matches && account.owner == owner && !self.profile_paused.load(Ordering::Acquire)
             && !self.shutting_down.load(Ordering::Acquire))
@@ -2757,7 +2868,7 @@ pub async fn cmd_transfer_discard_legacy(
     let mut jobs = engine.jobs.write().await;
     if ids
         .iter()
-        .any(|id| jobs.get(id).is_none_or(|job| job.owner_id.is_some()))
+        .any(|id| jobs.get(id).is_none_or(|job| job.owner_id.is_some() || job.retained_reader()))
     {
         return Err("Only unassigned queue records can be discarded".into());
     }

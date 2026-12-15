@@ -80,6 +80,7 @@ pub(super) struct Grant {
     bandwidth: Arc<BandwidthManager>,
     closed: AtomicBool,
     sealed: AtomicBool,
+    pub(super) publication: OnceLock<Publication>,
 }
 
 impl Grant {
@@ -129,18 +130,20 @@ impl Grant {
         Ok((self.budget, free, self.snapshot(a)?.1))
     }
 
-    pub(super) fn sign_result(&self, a: &Approval, body: &[u8]) -> Result<[u8; 64], ()> {
+    pub(super) fn sign_result(&self, a: &Approval, checked: &pair::CheckedResult) -> Result<[u8; 64], ()> {
         a.current()?;
+        let body = checked.bytes();
         let prefix: &[u8] = match a.job {
             Job::Copy { .. } => b"TD460/published/v1",
             Job::Restore { .. } => b"TD460/reader/v1:live-full:completed:persisted:saved:reconciled",
         };
         let tail = body.strip_prefix(prefix).ok_or(())?;
         let n = if matches!(&a.job, Job::Copy { .. }) { 44 } else { 84 };
-        if tail.len() != n || !tail.starts_with(&self.expected) || self.sealed.swap(true, Ordering::AcqRel) {
-            return Err(());
-        }
+        if tail.len() != n || !tail.starts_with(&self.expected) { return Err(()); }
+        // Serialize the transition with signing the final pre-publication offer.
         let key = self.key.lock().map_err(|_| ())?;
+        self.verify(a)?;
+        if self.sealed.swap(true, Ordering::AcqRel) { return Err(()); }
         let sig = key.as_ref().ok_or(())?.0.sign(body).to_bytes();
         self.verify(a)?;
         Ok(sig)
@@ -153,7 +156,6 @@ pub(crate) struct Session {
     draft: Mutex<Option<Approval>>,
     active: OnceLock<Arc<Approval>>,
     // Phase cannot revert from signed publication to initial upload.
-    publication: OnceLock<Publication>,
     end: Instant,
     offered: Mutex<[Option<(Window, Instant)>; 2]>,
 }
@@ -206,6 +208,7 @@ impl Session {
             revoked: AtomicBool::new(false),
             grant: Grant {
                 key: Mutex::new(Some(device)), expected: review.plan, actual: Mutex::new(None),
+                publication: OnceLock::new(),
                 budget: review.budget, closed: AtomicBool::new(false), sealed: AtomicBool::new(false),
                 bandwidth: app.try_state::<Arc<BandwidthManager>>().ok_or(())?.inner().clone(),
             },
@@ -233,7 +236,7 @@ impl Session {
         if !app.manage(trust.clone()) { return Err(()); }
         Ok(Self {
             app, trust, draft: Mutex::new(Some(a)), active: OnceLock::new(),
-            publication: OnceLock::new(), end, offered: Mutex::new([None, None]),
+            end, offered: Mutex::new([None, None]),
         })
     }
 
@@ -253,9 +256,14 @@ impl Session {
         bytes.extend(plan);
         bytes.extend(w.start.to_be_bytes());
         bytes.extend(w.end.to_be_bytes());
+        if w.published.is_none() && (self.trust.grant.publication.get().is_some()
+            || self.trust.grant.sealed.load(Ordering::Acquire)) { return Err(()); }
         if let Some(p) = w.published {
+            if self.trust.local == Role::Sender && self.trust.grant.publication.get() != Some(&p) {
+                return Err(());
+            }
             if p.message <= 0 || p.document <= 0
-                || self.publication.get().is_some_and(|v| v != &p) { return Err(()); }
+                || self.trust.grant.publication.get().is_some_and(|v| v != &p) { return Err(()); }
             let mut proof = b"TD460/published/v1".to_vec();
             proof.extend(plan);
             proof.extend(p.message.to_be_bytes());
@@ -276,8 +284,18 @@ impl Session {
             let body = self.body(a, w)?;
             let mut offered = self.offered.lock().map_err(|_| ())?;
             let phase = usize::from(w.published.is_some());
+            if phase == 0 && (offered[1].is_some() || self.trust.grant.sealed.load(Ordering::Acquire)) {
+                return Err(());
+            }
             let tick = Instant::now();
             let now = pair::now()?;
+            // The first restore window must overlap a real, unexpired offer
+            // from each host. An expired sender phase cannot be revived.
+            if phase == 1 && offered[1].is_none() {
+                let (previous, deadline) = offered[0].ok_or(())?;
+                if deadline <= tick || previous.end <= now || w.start <= previous.start
+                    || w.end <= previous.end { return Err(()); }
+            }
             if let Some((previous, deadline)) = offered[phase] {
                 if deadline <= tick || previous.end <= now || (previous != w &&
                     (w.start <= previous.start || w.end <= previous.end
@@ -290,8 +308,13 @@ impl Session {
                 offered[phase] = Some((w, self.end.min(tick + Duration::from_millis(left))));
             }
             let key = self.trust.grant.key.lock().map_err(|_| ())?;
+            if phase == 0 && self.trust.grant.sealed.load(Ordering::Acquire) { return Err(()); }
             let sig = key.as_ref().ok_or(())?.0.sign(&body).to_bytes();
             self.trust.grant.verify(a)?;
+            let done = pair::now()?;
+            if done < now || done >= w.end || Instant::now() >= offered[phase].ok_or(())?.1 {
+                return Err(());
+            }
             Ok(sig)
         })
     }
@@ -303,7 +326,7 @@ impl Session {
         // Reject an unauthenticated window before it can advance a signing slot.
         self.with_approval(|a| {
             let peer = match (self.trust.local, w.published) {
-                (Role::Sender, None) => self.trust.reader,
+                (Role::Sender, _) => self.trust.reader,
                 (Role::Reader, Some(_)) => self.trust.sender,
                 _ => return Err(()),
             };
@@ -313,12 +336,14 @@ impl Session {
         self.with_approval(|a| {
             let body = self.body(a, w)?;
             let (sender, reader, peer) = match (self.trust.local, w.published) {
-                (Role::Sender, None) => (own, remote, self.trust.reader),
+                (Role::Sender, _) => (own, remote, self.trust.reader),
                 (Role::Reader, Some(_)) => (remote, own, self.trust.sender),
                 _ => return Err(()),
             };
             pair::check(&peer, &body, &remote)?;
             let mut slot = self.trust.grant.actual.lock().map_err(|_| ())?;
+            if w.published.is_none() && (self.trust.grant.publication.get().is_some()
+                || self.trust.grant.sealed.load(Ordering::Acquire)) { return Err(()); }
             let now = pair::now()?;
             let remaining = w.end.checked_sub(now).filter(|v| *v > 0).ok_or(())?;
             if now < w.start || remaining > 60_000 || slot.as_ref().is_some_and(|old|
@@ -326,7 +351,7 @@ impl Session {
                 || w.end <= old.proof.until_ms || now >= old.proof.until_ms)
             { return Err(()); }
             if let Some(p) = w.published {
-                if self.publication.get_or_init(|| p) != &p { return Err(()); }
+                if self.trust.grant.publication.get_or_init(|| p) != &p { return Err(()); }
             }
             self.trust.grant.verify(a)?;
             *slot = Some(Live {
@@ -338,12 +363,12 @@ impl Session {
         })
     }
 
-    pub(crate) async fn execute(&self) -> Result<(), ()> {
+    pub(crate) async fn execute(&self) -> Result<pair::Receipt, ()> {
         let a = {
             let mut slot = self.draft.lock().map_err(|_| ())?;
             let mut a = slot.take().ok_or(())?;
             if let Job::Restore { message, document, .. } = &mut a.job {
-                let p = self.publication.get().ok_or(())?;
+                let p = self.trust.grant.publication.get().ok_or(())?;
                 *message = p.message;
                 *document = p.document;
             }
@@ -352,7 +377,27 @@ impl Session {
             self.active.set(a.clone()).map_err(|_| ())?;
             a
         };
-        pair::dispatch(self.app.clone(), a).await
+        let receipt = pair::dispatch(self.app.clone(), a.clone()).await?;
+        a.current()?;
+        if let pair::Receipt::Published(p) = &receipt {
+            let _guard = self.offered.lock().map_err(|_| ())?;
+            self.trust.grant.publication.set(*p).map_err(|_| ())?;
+        }
+        self.trust.grant.verify(&a)?;
+        Ok(receipt)
+    }
+
+    // A local trusted archive may pin the pre-existing commitments before
+    // dispatch. This has no key material and cannot reconstruct a grant.
+    pub(crate) fn archive_pin(&self) -> Result<pair::ArchivePin, ()> {
+        self.with_approval(|a| {
+            self.trust.grant.verify(a)?;
+            if self.trust.local != Role::Sender { return Err(()); }
+            Ok(pair::ArchivePin {
+                sender: self.trust.sender, reader: self.trust.reader, plan: self.trust.bind(a)?,
+                operation: a.operation, publication: a.publication_id, size: a.size, digest: a.digest,
+            })
+        })
     }
 
     pub(crate) async fn reconcile(&self, signature: Option<[u8; 64]>) -> Result<ReceiptState, ()> {
