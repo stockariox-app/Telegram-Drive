@@ -103,6 +103,41 @@ async fn once(
     Ok(())
 }
 
+// Separate opt-in. The only response after exchanging public offers is a
+// transcript digest. No approval is created. Disconnect destroys the signing key.
+async fn pair_once(
+    app: &tauri::AppHandle, pipe: &mut NamedPipeServer, role: Role,
+) -> Result<(), ()> {
+    use crate::v01_host::issuer::hosts::{Offer, WIDTH};
+    let client = local_client(pipe)?;
+    let mut frame = [0u8; 37];
+    timeout(Duration::from_secs(2), pipe.read_exact(&mut frame))
+        .await.map_err(|_| ())?.map_err(|_| ())?;
+    let tag = if role == Role::Sender { b'A' } else { b'B' };
+    if &frame[..4] != b"TDH2" || frame[4] != tag { return Err(()); }
+    let nonce = frame[5..].try_into().map_err(|_| ())?;
+    let mut ack = [0u8; 1];
+    let offer = tokio::select! {
+        biased;
+        _ = pipe.read(&mut ack) => return Err(()),
+        out = timeout(Duration::from_secs(47), Offer::open(app, role, nonce)) =>
+            out.map_err(|_| ())??,
+    };
+    if local_client(pipe)? != client { return Err(()); }
+    pipe.write_all(offer.public()).await.map_err(|_| ())?;
+    let mut remote = [0u8; WIDTH];
+    timeout(Duration::from_secs(180), pipe.read_exact(&mut remote))
+        .await.map_err(|_| ())?.map_err(|_| ())?;
+    if local_client(pipe)? != client { return Err(()); }
+    let matched = offer.finish(remote)?;
+    pipe.write_all(matched.digest()).await.map_err(|_| ())?;
+    drop(matched);
+    timeout(Duration::from_secs(4), pipe.read_exact(&mut ack))
+        .await.map_err(|_| ())?.map_err(|_| ())?;
+    if ack != [1] || local_client(pipe)? != client { return Err(()); }
+    Ok(())
+}
+
 pub(crate) fn opt_in(app: tauri::AppHandle) {
     // An isolated driver or debug artifact must never accept discovery clients,
     // even if someone launches the executable with the release flag.
@@ -111,9 +146,10 @@ pub(crate) fn opt_in(app: tauri::AppHandle) {
     }
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     let [flag] = args.as_slice() else { return };
-    let role = if flag == "--td-mcp-read-sender" {
+    let pairing = flag == "--td-pair-sender" || flag == "--td-pair-reader";
+    let role = if flag == "--td-mcp-read-sender" || flag == "--td-pair-sender" {
         Role::Sender
-    } else if flag == "--td-mcp-read-reader" {
+    } else if flag == "--td-mcp-read-reader" || flag == "--td-pair-reader" {
         Role::Reader
     } else {
         return;
@@ -129,6 +165,11 @@ pub(crate) fn opt_in(app: tauri::AppHandle) {
         let _ = timeout(Duration::from_secs(900), async {
             for _ in 0..8 {
                 if pipe.connect().await.is_err() {
+                    break;
+                }
+                if pairing {
+                    let _ = timeout(Duration::from_secs(240), pair_once(&app, &mut pipe, role)).await;
+                    let _ = pipe.disconnect();
                     break;
                 }
                 let _ = timeout(Duration::from_secs(36), once(&app, &mut pipe, role)).await;

@@ -1,6 +1,8 @@
 //! In-process issuance only. This is NOT a deserialization or MCP boundary.
 //! Neither the discovery request nor possession of a channel name can construct
 //! the independent, reviewed pins and local role required here.
+#[path = "v01_hosts.rs"]
+pub(crate) mod hosts;
 use super::{
     pair::{self, Attestation, Endpoint, ReceiptState, Trust},
     Approval, Binding, Job, Role,
@@ -37,6 +39,7 @@ pub(crate) struct Reviewed {
     pub reader: Endpoint,
     pub binding: Binding,
     pub transport: [u8; 32],
+    pub paired_hosts: [u8; 32],
     pub owner: i64,
     pub channel: i64,
     pub operation: uuid::Uuid,
@@ -152,6 +155,7 @@ impl Grant {
 
 pub(crate) struct Session {
     app: tauri::AppHandle,
+    control: super::control_scope::Control,
     trust: Arc<Trust>,
     draft: Mutex<Option<Approval>>,
     active: OnceLock<Arc<Approval>>,
@@ -164,7 +168,7 @@ impl Session {
     // Caller supplies trusted host objects only, never a client-selected path.
     // On B require an unbound restore until A's publication is verified.
     pub(crate) async fn issue(
-        app: tauri::AppHandle, device: Device, review: Reviewed, job: Job,
+        app: tauri::AppHandle, hosts: hosts::Hosts, review: Reviewed, job: Job,
     ) -> Result<Self, ()> {
         let tick = Instant::now();
         let lifetime = review.expires_ms.checked_sub(pair::now()?).ok_or(())?;
@@ -177,6 +181,8 @@ impl Session {
             || review.python_sha256 == [0; 32]
         { return Err(()); }
         let end = tick + Duration::from_millis(lifetime);
+        let (device, control) = hosts.consume(&review)?;
+        control.recheck().await?;
         let root = app.path().app_data_dir().map_err(|_| ())?;
         let _guard = super::freeze(&root, true)?;
         let account = AccountGuard::open(&root, None).map_err(|_| ())?;
@@ -195,7 +201,7 @@ impl Session {
             }
             _ => return Err(()),
         };
-        if account.owner != review.owner || local.key != device.public()
+        if !account.same_session(&control.account) || account.owner != review.owner || local.key != device.public()
             || local.process != std::process::id() || review.transport == [0; 32]
         { return Err(()); }
         let exe = std::env::current_exe().map_err(|_| ())?;
@@ -203,6 +209,7 @@ impl Session {
         if super::fingerprint(held.last().ok_or(())?)?.1 != local.image { return Err(()); }
         let trust = Arc::new(Trust {
             sender: review.sender, reader: review.reader, local: review.binding.role,
+            paired_hosts: review.paired_hosts,
             private_transport: review.transport, policy: review.binding.policy,
             owner: review.owner, channel: review.channel, generation: review.binding.generation,
             revoked: AtomicBool::new(false),
@@ -235,7 +242,7 @@ impl Session {
         // No replacement of a living or previously consumed process grant.
         if !app.manage(trust.clone()) { return Err(()); }
         Ok(Self {
-            app, trust, draft: Mutex::new(Some(a)), active: OnceLock::new(),
+            app, control, trust, draft: Mutex::new(Some(a)), active: OnceLock::new(),
             end, offered: Mutex::new([None, None]),
         })
     }

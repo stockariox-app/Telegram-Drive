@@ -23,3 +23,17 @@ Las pruebas de consola del catálogo en A cubrieron ocho herramientas de emisor 
 El nuevo lector supervisado conserva la fila de la descarga. Antes de comenzar se rechaza cualquier fila V01. Tras la lectura se requiere exactamente una fila propia con resultado Saved y coincidencia del propietario, operación, carpeta, mensaje, destino, longitud y estado en memoria y SQLite. Se comprueba antes y después de consultar el documento exacto en Telegram. En caso de interrupción se conserva el registro y el reinicio no lo debe programar. No se retira al limpiar terminados. El controlador incluye casos de recuperación del registro, discrepancias e interrupción. Falta ejecutarlos en B.
 
 La firma de publicación se entrega al anfitrión solo después de persistir el recibo. La segunda fase requiere una oferta vigente previa y una nueva ventana superpuesta con la publicación firmada por A. Se bloquea la vuelta a la fase de envío. B solo puede entregar una firma de recuperación tras medir los bytes y comprobar el resumen. La revocación local cierra la sesión. El par remoto deja de poder renovar y una ventana ya firmada puede durar hasta 60 segundos. archive_pin permite retener el compromiso previo de la sesión sin la clave privada. Falta almacenamiento de confianza independiente para verificarlo tras un reinicio. Ningún recibo histórico habilita un segundo intento.
+
+## Cotejo de los anfitriones y destinos
+
+La titular autorizó «04 - Servidores» para mensajes técnicos cifrados y «05 - Películas» para los videos, condicionados a la misma cuenta y privacidad en los dos equipos. No publicar nombres, rutas, credenciales ni videos en 04. No cambiar los participantes ni crear invitaciones. La comprobación nueva incluye los dos canales en la firma de cada oferta. El nombre de la máquina solo sirve para descartar coincidencias, no acredita identidad física. Los identificadores de canal y cuenta permanecen dentro del proceso. La imagen x64 debe ser la misma y estar revisada localmente en ambos equipos.
+
+Este modo no existe en a0432fb. Tras compilar y revisar este cambio, solo para la comprobación de identidad, arrancar una única instancia del ejecutable revisado con --td-pair-sender en A o --td-pair-reader en B. Una vez conectada la aplicación, desde una consola local real ejecutar en cada equipo el cliente revisado.
+
+| A | B |
+|---|---|
+| python -I -B -S host_pair.py A | python -I -B -S host_pair.py B |
+
+Intercambiar las fichas y ofertas públicas en privado. Introducir en cada consola la huella vista en la otra laptop o confirmada por una persona conocida mediante una llamada independiente. Intercambiar las pruebas de posesión efímeras. Cancelar con Ctrl+C ante una discrepancia. La confirmación humana de ambos resultados se registra aparte, sin copiar las fichas. Las ofertas vencen a los 180 segundos y el diálogo completo a los 300 segundos. Una tubería local para un intento, sin servicio ni puerto. Este modo destruye las claves, no escribe en los canales ni crea permisos.
+
+El emisor interno ahora requiere que el par nativo verificado coincida con la revisión independiente y con la misma sesión de Telegram al emitir la autorización. El diálogo de consulta no es el proveedor productivo de la autorización de agente. Falta la validación real de ambos binarios y la sesión operativa aprobada. La prueba de Python en dos procesos usó transporte y firmas ficticios. Se cubrieron 17 rechazos y 2 consolas redirigidas. No se acreditaron la firma nativa, el par físico ni una recuperación.

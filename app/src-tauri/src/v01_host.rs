@@ -1,4 +1,6 @@
 //! Windows only. No public command, argument-based activation or session import.
+#[path = "v01_control_scope.rs"]
+pub(crate) mod control_scope;
 #[path = "v01_pair.rs"]
 pub(crate) mod pair;
 #[path = "v01_issuer.rs"]

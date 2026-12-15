@@ -18,6 +18,7 @@ pub(crate) struct Endpoint {
 pub(crate) struct Trust {
     pub sender: Endpoint,
     pub reader: Endpoint,
+    pub paired_hosts: [u8;32],
     pub private_transport: [u8;32],
     pub policy: [u8;32],
     pub owner: i64,
@@ -68,7 +69,7 @@ impl Trust {
             Role::Reader => (&self.reader,&self.sender),
         };
         if self.revoked.load(std::sync::atomic::Ordering::Acquire)
-            || self.private_transport == [0;32] || self.policy != a.binding.policy
+            || self.paired_hosts == [0;32] || self.private_transport == [0;32] || self.policy != a.binding.policy
             || self.owner != a.owner || self.channel != a.channel
             || self.generation != a.binding.generation || self.local != a.binding.role
             || local.device != a.local_device || other.device != a.other_device
@@ -77,7 +78,7 @@ impl Trust {
             || local.process != a.process_id || a.source_version == [0;32]
         { return Err(()); }
         let mut hash = Sha256::new();
-        hash.update(b"TD460/V01/production/ordinary/v1");
+        hash.update(b"TD460/V01/production/ordinary/v2");
         for e in [self.sender, self.reader] {
             if e.process == 0 || [e.device,e.agent,e.image,e.key].contains(&[0;32]) {
                 return Err(());
@@ -88,6 +89,7 @@ impl Trust {
             hash.update(e.image);
             hash.update(e.key);
         }
+        hash.update(self.paired_hosts);
         hash.update(self.private_transport);
         hash.update(self.policy);
         hash.update(self.generation.to_be_bytes());
