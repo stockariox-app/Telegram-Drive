@@ -14,7 +14,7 @@ use tokio::time::{sleep, timeout};
 use zeroize::Zeroizing;
 
 const ROUNDS: u8 = 90;
-const INTERVAL: Duration = Duration::from_secs(18);
+const SAFETY: Duration = Duration::from_secs(3);
 const SIZE: usize = 221;
 const PUBLISHED: u8 = 1;
 const RESTORED: u8 = 2;
@@ -157,14 +157,50 @@ impl<'a> Link<'a> {
         })
     }
 
+    fn remaining(&self, window: Option<Window>) -> Result<Duration, ()> {
+        self.live()?;
+        let now = pair::now()?;
+        let tick = std::time::Instant::now();
+        let mut left = self.session.end.saturating_duration_since(tick);
+        let civil = |end: u64| Duration::from_millis(end.saturating_sub(now));
+        if let Some(w) = window { left = left.min(civil(w.end)); }
+        {
+            let slot = self.session.trust.grant.actual.lock().map_err(|_| ())?;
+            if let Some(live) = slot.as_ref() {
+                left = left.min(live.deadline.saturating_duration_since(tick))
+                    .min(civil(live.proof.until_ms));
+            }
+        }
+        // Before publication B offers readiness but cannot accept an upload
+        // grant. Respect the most recent outstanding local offer as well.
+        let offers = self.session.offered.lock().map_err(|_| ())?;
+        if let Some((w, d)) = offers[1].or(offers[0]) {
+            left = left.min(d.saturating_duration_since(tick)).min(civil(w.end));
+        }
+        left.checked_sub(SAFETY).filter(|t| !t.is_zero()).ok_or(())
+    }
+
+    fn interval(&self, elapsed: Duration) -> Result<Duration, ()> {
+        let left = self.remaining(None)?;
+        let reserve = elapsed.saturating_add(elapsed / 2).saturating_add(SAFETY)
+            .max(Duration::from_secs(20));
+        // Begin the next round sooner on slow links. Never grow a lease.
+        if left <= elapsed.saturating_add(SAFETY) { return Err(()); }
+        Ok((left / 3).min(left.saturating_sub(reserve)).max(Duration::from_millis(200)))
+    }
+
     async fn privacy(&self) -> Result<(), ()> {
         self.live()?;
-        self.session.control.recheck().await?;
-        self.session.recheck_video().await?;
+        tokio::try_join!(self.session.control.recheck(), self.session.recheck_video())?;
         self.live()
     }
 
     async fn post(&mut self, frame: Frame) -> Result<(), ()> {
+        let limit = self.remaining(Some(frame.window))?;
+        timeout(limit, self.post_once(frame)).await.map_err(|_| ())?
+    }
+
+    async fn post_once(&mut self, frame: Frame) -> Result<(), ()> {
         let index = self.sent;
         if index >= ROUNDS { return Err(()); }
         let text = encode(&self.cipher, self.session.trust.grant.expected,
@@ -198,7 +234,8 @@ impl<'a> Link<'a> {
         let sender = self.session.trust.local == Role::Reader;
         let prefix = tag(plan, sender, self.received);
         let control = &self.session.control;
-        let (id, frame) = timeout(Duration::from_secs(46), async {
+        let limit = self.remaining(None)?.min(Duration::from_secs(46));
+        let (id, frame) = timeout(limit, async {
             self.privacy().await?;
             loop {
                 self.live()?;
@@ -211,8 +248,14 @@ impl<'a> Link<'a> {
                         || msg.media().is_some() { return Err(()); }
                     found = Some((msg.id(), decode(&self.cipher, plan, sender, self.received, msg.text())?));
                 }
-                if let Some(value) = found { return Ok(value); }
-                sleep(Duration::from_secs(2)).await;
+                if let Some((id, frame)) = found {
+                    // The audience may have changed during polling. Check
+                    // both destinations again just before accepting the proof.
+                    self.privacy().await?;
+                    self.remaining(Some(frame.window))?;
+                    return Ok((id, frame));
+                }
+                sleep((self.remaining(None)? / 8).min(Duration::from_secs(2))).await;
             }
         }).await.map_err(|_| ())??;
         self.live()?;
@@ -227,6 +270,7 @@ impl<'a> Link<'a> {
         let mut publication = None;
         let mut started = false;
         loop {
+            let sent_at = std::time::Instant::now();
             let start = pair::now()?.checked_sub(2_000).ok_or(())?;
             let left = s.with_approval(|a| a.valid_until_ms.checked_sub(start).ok_or(()))?;
             // Never request another grant with an identical hard stop. Leave
@@ -266,15 +310,16 @@ impl<'a> Link<'a> {
                 if publication.is_none() { return Err(()); }
                 return Ok(Outcome::Confirmed(s.reconcile(Some(signature)).await?));
             }
+            let interval = self.interval(sent_at.elapsed())?;
             if publication.is_none() {
                 started = true;
-                if let Ok(done) = timeout(INTERVAL, upload.as_mut()).await {
+                if let Ok(done) = timeout(interval, upload.as_mut()).await {
                     let pair::Receipt::Published(p) = done? else { return Err(()) };
                     publication = Some(p);
                 }
             } else {
                 s.with_approval(|a| a.current().map(|_| ()))?;
-                sleep(INTERVAL).await;
+                sleep(interval).await;
             }
         }
     }
