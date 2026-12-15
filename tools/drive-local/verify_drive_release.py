@@ -19,6 +19,10 @@ from videos_stdio import unique
 BASELINE = "b662447f3af233867aef0c91476f3cc05899210bb031a1a9337e80e431ed8111"
 
 
+# Known non-distributable debug build without embedded frontend (B).
+DEV_6CAEA42 = "550ee573be970897c6b7abd37c7c79c4631ceeeb954f52ff1a28b8fe4a1c6f6a"
+
+
 def check_file(path, digest):
     k = _dll("kernel32")
     before = _regular(k, path)
@@ -65,6 +69,9 @@ def run():
         return dict(status, original_matches=True)
     action, expected = sys.argv[1:]
     _require(action in ("--candidate", "--pin-installed"))
+    if expected.lower() == DEV_6CAEA42:
+        print('{"verified":false,"status":"development_artifact_blocked"}')
+        raise SystemExit(2)
     _require(re.fullmatch("[a-f0-9]{64}", expected) and expected != BASELINE)
     folder = home / "td-drive-release"
     check_file(folder / "app.exe", expected)

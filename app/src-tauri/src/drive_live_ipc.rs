@@ -104,6 +104,11 @@ async fn once(
 }
 
 pub(crate) fn opt_in(app: tauri::AppHandle) {
+    // An isolated driver or debug artifact must never accept discovery clients,
+    // even if someone launches the executable with the release flag.
+    if cfg!(any(debug_assertions, feature = "native-e2e")) {
+        return;
+    }
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     let [flag] = args.as_slice() else { return };
     let role = if flag == "--td-mcp-read-sender" {
