@@ -326,6 +326,78 @@ pub(crate) struct TransferStore {
 }
 
 impl TransferStore {
+    /// Queue classification only. This does not prove remote data availability,
+    /// replace the one-shot journal check or authorize another publication.
+    #[cfg(all(windows, desktop))]
+    pub(crate) async fn v01_history_matches(
+        &self,
+        owner: i64,
+        mut jobs: HashMap<String, TransferJob>,
+    ) -> Result<bool, String> {
+        if owner <= 0 {
+            return Ok(false);
+        }
+        let owner = owner.to_string();
+        crate::db::with_connection(self.connection.clone(), move |db| {
+            let mut publications = std::collections::HashSet::new();
+            // A single SQLite snapshot must agree on the index columns AND
+            // the entire canonical persisted payload, without a tombstone.
+            let mut rows = db.prepare(
+                "SELECT j.id, j.direction, j.status, j.queue_position, j.revision,
+                        j.payload_json, j.created_at, j.updated_at,
+                        EXISTS(SELECT 1 FROM transfer_tombstones t WHERE t.id=j.id)
+                 FROM transfer_jobs j"
+            ).map_err(|_| "Queue history unavailable")?;
+            while rows.next().map_err(|_| "Queue history unavailable")? == SqliteState::Row {
+                let text = |i: usize| rows.read::<String, _>(i).map_err(|_| "Invalid queue text");
+                let number = |i: usize| rows.read::<i64, _>(i).map_err(|_| "Invalid queue index");
+                let id = text(0)?;
+                let Some(job) = jobs.remove(&id) else { return Ok(false) };
+                if job.id != id || id.trim().is_empty() || id.to_ascii_lowercase().starts_with("v01")
+                    || job.owner_id.as_deref() != Some(owner.as_str())
+                    || job.origin.is_some() || job.sync_path.is_some()
+                    || job.status != TransferStatus::Completed || job.persistence_pending
+                    || job.retry_at.is_some() || job.network_retries != 0
+                    || job.error.is_some() || job.error_category.is_some()
+                    || job.copy_intent.is_some() || job.scheduled_post.is_some()
+                    || job.publication_replay || job.temp_zip_path.is_some() || job.url.is_some()
+                    || job.progress != 100 || job.speed_bytes_per_sec != 0 || job.total_bytes == 0
+                    || job.transferred_bytes != job.total_bytes || job.filename.is_empty()
+                    || !job.message_id.is_some_and(|id| id > 0)
+                    || job.folder_id.is_some_and(|id| id <= 0)
+                    || job.revision < 2 || job.created_at <= 0 || job.updated_at < job.created_at
+                    || job.queue_position < 0 || text(1)? != enum_json(&job.direction)?
+                    || text(2)? != "completed" || number(3)? != job.queue_position
+                    || number(4)? != u64_to_i64(job.revision)?
+                    || text(5)? != serde_json::to_string(&job).map_err(|_| "Invalid queue payload")?
+                    || number(6)? != job.created_at || number(7)? != job.updated_at
+                    || number(8)? != 0
+                {
+                    return Ok(false);
+                }
+                let ordinary = |path: &str| !path.trim().is_empty()
+                    && !path.split(['/', '\\']).any(|s| s.eq_ignore_ascii_case("V01-once"));
+                match (job.direction, job.kind) {
+                    (TransferDirection::Download, TransferKind::Download)
+                        if job.download_outcome == Some(DownloadOutcome::Saved)
+                            && job.save_path.as_deref().is_some_and(ordinary)
+                            && job.path.is_none() && job.publication_proof.is_none()
+                            && job.publication_random_id.is_none() => {}
+                    (TransferDirection::Upload, TransferKind::LocalUpload)
+                        if job.download_outcome.is_none() && job.save_path.is_none()
+                            && job.path.as_deref().is_some_and(ordinary)
+                            && job.publication_random_id.is_some_and(|id| publications.insert(id))
+                            && job.publication_proof.as_ref().is_some_and(|proof| {
+                                Some(proof.message_id) == job.message_id
+                                    && proof.document_id > 0 && proof.stored_size == job.total_bytes
+                            }) => {}
+                    _ => return Ok(false),
+                }
+            }
+            Ok(jobs.is_empty())
+        }).await
+    }
+
     pub(crate) fn open(path: &Path) -> Result<(Self, Vec<TransferJob>), String> {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
@@ -2065,6 +2137,31 @@ impl TransferEngine {
             }
         }
         paths
+    }
+
+    #[cfg(all(windows, desktop))]
+    pub(crate) async fn v01_quiescent_history(&self, owner: i64) -> Result<bool, String> {
+        let _mutation = self.mutation_lock.lock().await;
+        if owner <= 0 || self.shutting_down.load(Ordering::Acquire) {
+            return Ok(false);
+        }
+        if !self.active.lock().await.is_empty() {
+            return Ok(false);
+        }
+        if !self.pending_commits.lock().await.is_empty() {
+            return Ok(false);
+        }
+        if !self.prompt_tokens.lock().await.is_empty() {
+            return Ok(false);
+        }
+        let account = self.account(Some(&owner.to_string()))?;
+        // Writers (including profile switches) take mutation_lock first.
+        // Do not carry any job, token or active-map guards into SQLite I/O.
+        let jobs = self.jobs.read().await.clone();
+        let matches = self.store.v01_history_matches(owner, jobs).await?;
+        account.validate()?;
+        Ok(matches && account.owner == owner && !self.profile_paused.load(Ordering::Acquire)
+            && !self.shutting_down.load(Ordering::Acquire))
     }
 
     #[cfg(all(windows, desktop))]

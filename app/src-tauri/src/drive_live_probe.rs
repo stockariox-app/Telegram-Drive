@@ -17,6 +17,89 @@ use tauri::Manager;
 const FOLDER: &str = "05 - Películas";
 const TITLE: &str = "05 - Películas [TD]";
 
+/// Called only after checking the live account and owner-only audience.
+/// Grammers d07f96f preserves service events, but its iterator hides the
+/// inexact flag. Check the raw response before treating a history as clean.
+pub(crate) async fn pristine(
+    client: &grammers_client::Client,
+    peer: &Peer,
+    owner: i64,
+) -> Result<bool, ()> {
+    let Peer::Channel(channel) = peer else {
+        return Err(());
+    };
+    let raw = &channel.raw;
+    if owner <= 0 || raw.id <= 0 || !raw.creator || !raw.broadcast || raw.title != TITLE {
+        return Err(());
+    }
+    // At most creation and one explicit timer disable can be harmless. Ask
+    // for both plus one sentinel. An exact count must prove this is the whole
+    // history, never an offset page, cached response or truncated prefix.
+    let request = tl::functions::messages::GetHistory {
+        peer: tl::enums::InputPeer::Channel(tl::types::InputPeerChannel {
+            channel_id: raw.id,
+            access_hash: raw.access_hash.filter(|v| *v != 0).ok_or(())?,
+        }),
+        offset_id: 0,
+        offset_date: 0,
+        add_offset: 0,
+        limit: 3,
+        max_id: 0,
+        min_id: 0,
+        hash: 0,
+    };
+    let response = tokio::time::timeout(Duration::from_secs(5), client.invoke(&request))
+        .await
+        .map_err(|_| ())?
+        .map_err(|_| ())?;
+    let tl::enums::messages::Messages::ChannelMessages(page) = response else {
+        return Err(());
+    };
+    if page.inexact
+        || page.offset_id_offset.unwrap_or(0) != 0
+        || !page.topics.is_empty()
+        || page.chats.iter().any(|chat| {
+            !matches!(chat, tl::enums::Chat::Channel(c)
+                if c.id == raw.id && c.title == TITLE && c.creator && c.broadcast)
+        })
+        || usize::try_from(page.count).ok() != Some(page.messages.len())
+    {
+        return Err(());
+    }
+    if page.messages.len() > 2 {
+        return Ok(false);
+    }
+    let mut last_date = 0;
+    for (index, message) in page.messages.iter().rev().enumerate() {
+        let tl::enums::Message::Service(event) = message else {
+            return Ok(false);
+        };
+        // An unsigned channel post, even on an owner-only channel today,
+        // cannot establish who authored a past event. Never infer the sender.
+        if !matches!(&event.from_id, Some(tl::enums::Peer::User(u)) if u.user_id == owner)
+            || !matches!(&event.peer_id, tl::enums::Peer::Channel(c) if c.channel_id == raw.id)
+            || event.id != index as i32 + 1
+            || event.date <= 0
+            || event.date < last_date
+            || event.legacy
+            || event.saved_peer_id.is_some()
+            || event.reply_to.is_some()
+            || event.reactions.is_some()
+            || event.ttl_period.is_some()
+        {
+            return Ok(false);
+        }
+        match (index, &event.action) {
+            (0, tl::enums::MessageAction::ChannelCreate(created)) if created.title == TITLE => {}
+            (1, tl::enums::MessageAction::SetMessagesTtl(timer))
+                if timer.period == 0 && timer.auto_setting_from.is_none() => {}
+            _ => return Ok(false),
+        }
+        last_date = event.date;
+    }
+    Ok(true)
+}
+
 // A pre-existing, partial or dangling journal slot is not an invitation to retry.
 // Look for both roles so swapping role labels cannot erase a previous attempt.
 fn slots_clear(root: &Path) -> Result<bool, ()> {
@@ -67,6 +150,9 @@ async fn read_scope(app: &tauri::AppHandle, role: Role, challenge: [u8; 32]) -> 
     let client = state.client.lock().await.as_ref().cloned().ok_or(())?;
     account.validate_client(&client).await.map_err(|_| ())?;
     let idle = queue.v01_idle().await.map_err(|_| ())?;
+    if !queue.v01_quiescent_history(account.owner).await.map_err(|_| ())? {
+        return Err(());
+    }
     let clear = slots_clear(&local)?;
 
     // Bypass the four-minute folder cache. Never pick the first alias or use
@@ -125,16 +211,9 @@ async fn read_scope(app: &tauri::AppHandle, role: Role, challenge: [u8; 32]) -> 
     policy.revoke();
     evidence?;
 
-    // Same strict gate as v01_host::clean_destination for the first copy.
-    // Service events are not silently ignored. No media bytes are downloaded.
+    // No media bytes are downloaded. This snapshot cannot reserve an upload.
     account.validate().map_err(|_| ())?;
-    let history_empty = client
-        .iter_messages(&peer)
-        .limit(1)
-        .next()
-        .await
-        .map_err(|_| ())?
-        .is_none();
+    let history_empty = pristine(&client, &peer, account.owner).await?;
 
     // Check the actual title once more, not just the display alias seen above.
     account.validate().map_err(|_| ())?;
@@ -167,6 +246,8 @@ async fn read_scope(app: &tauri::AppHandle, role: Role, challenge: [u8; 32]) -> 
         || details.admins_count != Some(1)
         || details.exported_invite.is_some()
         || details.linked_chat_id.is_some()
+        || details.ttl_period.unwrap_or(0) != 0
+        || details.available_min_id.is_some_and(|id| id > 1)
         || !details.can_view_participants
         || details.participants_hidden
     {
@@ -174,6 +255,9 @@ async fn read_scope(app: &tauri::AppHandle, role: Role, challenge: [u8; 32]) -> 
     }
     account.validate_client(&client).await.map_err(|_| ())?;
     let queue_empty = queue.v01_idle().await.map_err(|_| ())? && idle;
+    if !queue.v01_quiescent_history(account.owner).await.map_err(|_| ())? {
+        return Err(());
+    }
     let local_slots_clear = slots_clear(&local)? && clear;
     account.validate().map_err(|_| ())?;
     Ok(json!({

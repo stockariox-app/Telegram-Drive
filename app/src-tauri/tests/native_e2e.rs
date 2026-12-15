@@ -61,6 +61,9 @@ mod v01_history;
 #[cfg(windows)]
 #[path = "native_e2e/v01_quota.rs"]
 mod v01_quota;
+#[cfg(windows)]
+#[path = "native_e2e/v01_queue.rs"]
+mod v01_queue;
 
 #[cfg(unix)]
 #[path = "native_e2e/multipart_surfaces.rs"]

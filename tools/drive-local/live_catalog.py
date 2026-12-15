@@ -26,6 +26,10 @@ _TYPES = {
     "archive": "zip rar 7z tar bz2 gz xz",
 }
 _BY_EXTENSION = {e: k for k, extensions in _TYPES.items() for e in extensions.split()}
+CATEGORIES = (*_TYPES, "other")
+# Extension alone cannot identify private or business ownership, or a video's genre.
+_REVIEW_OPTIONS = {"video": ("05", "06", "07", "08"), "audio": ("09",), "image": ("11",)}
+_PROTECTED = {"01", "02", "03", "04", "10"}
 
 
 def _require(ok):
@@ -183,17 +187,72 @@ class Catalog:
 
     def __init__(self):
         self._secret = secrets.token_bytes(32)
+        self._issued = {}
 
     def folders(self):
         return self._request(None)
 
     def files(self, folder: str):
+        return self._listing(folder, None)
+
+    def search(self, folder: str, category: str):
+        _require(type(category) is str and category in CATEGORIES)
+        return self._listing(folder, category)
+
+    def _listing(self, folder, category):
         if type(folder) is not str or folder not in _SELECTORS:
             raise ValueError("invalid_folder")
-        return self._request(folder)
+        view = self._request(folder)
+        visible = view["files"]
+        issued = self._issued.setdefault(folder, set())
+        issued.intersection_update(item["ref"] for item in visible)
+        if category is not None:
+            matches = [item for item in visible if item["category"] == category]
+            view.update(files=matches, count=len(matches), bytes=sum(r["bytes"] for r in matches),
+                        category=category, basis="extension")
+        if not view["truncated"]:
+            issued.update(item["ref"] for item in view["files"])
+        return view
+
+    def metadata(self, ref: str):
+        _require(type(ref) is str and re.fullmatch(r"[a-f0-9]{32}", ref))
+        folder, = [key for key, issued in self._issued.items() if ref in issued]
+        # Re-enumerate the validated view. No reference can be used as a path.
+        try:
+            view = self._request(folder)
+            _require(not view["truncated"])
+            item, = [r for r in view["files"] if hmac.compare_digest(ref, r["ref"])]
+        except Exception:
+            self._issued[folder].discard(ref)
+            raise
+        return dict(_META, folder=folder, item=item, basis="extension",
+                    metadata_revalidated=True, content_verified=False, partial=view["partial"])
+
+    def organize(self, folder: str):
+        _require(type(folder) is str and folder in _SELECTORS)
+        return self._request(folder, preview=True)
+
+    @staticmethod
+    def _preview(view, present):
+        source = view["folder"]
+        groups = {}
+        for item in view.pop("files"):
+            category = item["category"]
+            entry = groups.setdefault(category, dict(count=0, bytes=0))
+            entry["count"] += 1
+            entry["bytes"] += item["bytes"]
+        for category, entry in groups.items():
+            options = _REVIEW_OPTIONS.get(category, ("13",))
+            # Avoid routing material out of private, server or business scopes.
+            blocked = source in _PROTECTED or view["partial"] or source in options
+            entry["suggested_sections"] = [] if blocked else [s for s in options if s in present]
+            entry["review"] = "consider_sections" if entry["suggested_sections"] else "keep_in_place"
+        return dict(view, categories=groups, basis="extension", preview_only=True,
+                    approval_required=True, can_move=False, can_rename=False)
 
     def analyze(self, folder: str):
-        view = self.files(folder)
+        _require(type(folder) is str and folder in _SELECTORS)
+        view = self._request(folder)
         categories = {}
         sizes = Counter()
         for item in view.pop("files"):
@@ -206,7 +265,7 @@ class Catalog:
                     same_size_candidates=sum(n for n in sizes.values() if n > 1),
                     same_size_is_proof=False)
 
-    def _request(self, folder):
+    def _request(self, folder, *, preview=False):
         try:
             _require(os.name == "nt")
             k = _dll("kernel32")
@@ -229,7 +288,10 @@ class Catalog:
                 path = _ROOT + names[folder]
                 files, truncated = _list(k, path)
                 _directory(k, path)
-                view = self._project(folder, files, truncated, mount)
+                binding = hmac.digest(self._secret, mount + repr(owner).encode("ascii"), "sha256")
+                view = self._project(folder, files, truncated, binding)
+                if preview:
+                    view = self._preview(view, {s for s, name in names.items() if name in present})
             _require(mount == _mapping(k, self._secret) and owner == _owner(k))
             return view
         except Exception:
@@ -244,7 +306,7 @@ class Catalog:
                 continue
             _, dot, suffix = name.rpartition(".")
             category = _BY_EXTENSION.get(suffix.lower(), "other") if dot else "other"
-            tag = (b"catalog-v1\0" + mount + folder.encode("ascii") + modified
+            tag = (b"catalog-v2\0" + mount + folder.encode("ascii") + modified + attrs.to_bytes(4, "big")
                    + size.to_bytes(8, "big") + name.encode("utf-16-le"))
             ref = hmac.digest(self._secret, tag, "sha256")[:16].hex()
             projected.append({"ref": ref, "bytes": size, "category": category})

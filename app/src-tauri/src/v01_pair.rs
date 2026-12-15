@@ -14,8 +14,7 @@ pub(crate) struct Endpoint {
     pub key: [u8;32],
 }
 
-// Installed by a separately approved, authenticated app host only. This build
-// deliberately does not call manage() for this type.
+// Only issuer::Session may install a reviewed, one-operation trust binding.
 pub(crate) struct Trust {
     pub sender: Endpoint,
     pub reader: Endpoint,
@@ -26,11 +25,10 @@ pub(crate) struct Trust {
     pub local: Role,
     pub generation: u64,
     pub revoked: std::sync::atomic::AtomicBool,
-    pub attestation: fn(&Approval) -> Result<Attestation, ()>,
-    // Implemented only by the approved host. No key material in this module.
-    pub seal_effect: fn(&Approval, &[u8]) -> Result<[u8;64], ()>,
+    pub(super) grant: super::issuer::Grant,
 }
 
+#[derive(Clone)]
 pub(crate) struct Attestation {
     pub issued_ms: u64,
     pub until_ms: u64,
@@ -40,12 +38,12 @@ pub(crate) struct Attestation {
     pub publication: Option<[u8;64]>,
 }
 
-fn check(who: &Endpoint, bytes: &[u8], sig: &[u8;64]) -> Result<(), ()> {
+pub(super) fn check(who: &Endpoint, bytes: &[u8], sig: &[u8;64]) -> Result<(), ()> {
     let key = VerifyingKey::from_bytes(&who.key).map_err(|_| ())?;
     key.verify_strict(bytes, &Signature::from_bytes(sig)).map_err(|_| ())
 }
 
-fn now() -> Result<u64, ()> {
+pub(super) fn now() -> Result<u64, ()> {
     SystemTime::now().duration_since(UNIX_EPOCH).map_err(|_| ())?
         .as_millis().try_into().map_err(|_| ())
 }
@@ -118,7 +116,7 @@ impl Trust {
                 (&self.reader, body)
             }
         };
-        let signature = (self.seal_effect)(a, &bytes)?;
+        let signature = self.grant.sign_result(a, &bytes)?;
         check(key, &bytes, &signature)?;
         a.current()?;
         Ok(signature.to_vec())
@@ -126,7 +124,7 @@ impl Trust {
 
     pub(super) fn authorize(&self, a: &Approval) -> Result<Instant, ()> {
         let plan = self.bind(a)?;
-        let proof = (self.attestation)(a)?;
+        let proof = self.grant.current(a)?;
         let current = now()?;
         if a.valid_until_ms <= current || a.valid_until_ms - current > 1_800_000
             || proof.until_ms > a.valid_until_ms
@@ -162,14 +160,15 @@ impl Trust {
 }
 
 // Only this entry may call the production host. No registration or fallback.
-pub(crate) async fn dispatch(app: tauri::AppHandle, mut a: Approval) -> Result<(), ()> {
+pub(super) async fn dispatch(app: tauri::AppHandle, a: std::sync::Arc<Approval>) -> Result<(), ()> {
     let pair = app.try_state::<std::sync::Arc<Trust>>().ok_or(())?;
     let exe = std::env::current_exe().map_err(|_| ())?;
     let held = super::freeze(&exe, false)?;
     let image = super::fingerprint(held.last().ok_or(())?)?.1;
     let pinned = match pair.local { Role::Sender => pair.sender.image, Role::Reader => pair.reader.image };
-    if image != pinned || a.trust.is_some() { return Err(()); }
-    a.trust = Some(pair.inner().clone());
+    if image != pinned || !std::sync::Arc::ptr_eq(pair.inner(), a.trust.as_ref().ok_or(())?) {
+        return Err(());
+    }
     drop(pair);
     a.current()?;
     super::run(app, a).await
@@ -337,7 +336,7 @@ pub(crate) async fn reconcile(
     if m.id() != id || m.peer_ref().id != peer.id()
         || !matches!(m.media(), Some(Media::Document(d)) if d.id() == doc && d.size() as u64 == a.size)
         || !app.state::<std::sync::Arc<crate::transfer_engine::TransferEngine>>()
-            .v01_idle().await.map_err(|_| ())?
+            .v01_quiescent_history(a.owner).await.map_err(|_| ())?
     { return Err(()); }
     a.current()?;
     if let Some(signature) = reader {

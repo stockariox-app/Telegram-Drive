@@ -1599,6 +1599,17 @@ impl Driver {
     async fn dispatch(&mut self, request: Value) -> Result<Value, String> {
         let command = text(&request, "command")?.to_owned();
         #[cfg(all(windows, desktop))]
+        if command == "v01_queue_history" {
+            if request != json!({"command":"v01_queue_history"}) {
+                return Err("Fixed queue fixture only".into());
+            }
+            let state = self.transfer_retry()?;
+            if !state.active.is_empty() || !state.pending.is_empty() || !state.prompt_tokens.is_empty() {
+                return Ok(json!(false));
+            }
+            return Ok(json!(state.store.v01_history_matches(101, state.jobs.clone()).await?));
+        }
+        #[cfg(all(windows, desktop))]
         if command == "v01_history" {
             return crate::v01_host::pair::fixture::run(&self.root, &request);
         }

@@ -1,6 +1,8 @@
 //! Windows only. No public command, argument-based activation or session import.
 #[path = "v01_pair.rs"]
 pub(crate) mod pair;
+#[path = "v01_issuer.rs"]
+pub(crate) mod issuer;
 use crate::{
     commands::{download_destination::{DownloadCollisionPolicy, DownloadOutcome},
                fs as engine, TelegramState},
@@ -46,12 +48,6 @@ pub(crate) struct Approval {
     pub agent: [u8; 32],
     pub process_id: u32,
     pub challenge: [u8; 32],
-    // Live host callback: authenticate the exact plan and other device, recheck
-    // authorization, private audience agreement, budget and available space.
-    // Budget is the entitlement for THIS operation, inclusive of its reserved
-    // or prepaid bytes, not the remaining quota available to other operations.
-    // No issuer is installed in the production app.
-    pub lease: fn(&Approval) -> Result<(u64, u64, Instant), ()>,
 }
 
 impl Approval {
@@ -71,7 +67,7 @@ impl Approval {
             || self.expires.saturating_duration_since(Instant::now()) > Duration::from_secs(1800)
         { return Err(()); }
         self.account.validate().map_err(|_| ())?;
-        let (budget, free, fresh) = (self.lease)(self)?;
+        let (budget, free, fresh) = self.trust.as_ref().ok_or(())?.grant.lease(self)?;
         let signed = self.trust.as_ref().ok_or(())?.authorize(self)?;
         let now = Instant::now();
         if fresh <= now || fresh.saturating_duration_since(now) > Duration::from_secs(60) {
@@ -290,14 +286,18 @@ async fn clean_destination(app: &tauri::AppHandle, a: &Approval) -> Result<(), (
     let state = app.state::<TelegramState>();
     a.scope(&state).await?;
     let queue = app.state::<Arc<crate::transfer_engine::TransferEngine>>();
-    if !queue.v01_idle().await.map_err(|_| ())? { return Err(()); }
+    if !queue.v01_quiescent_history(a.owner).await.map_err(|_| ())? { return Err(()); }
     let client = state.client.lock().await.as_ref().cloned().ok_or(())?;
     let peer = state.peer_cache.read().await.get(&a.channel).cloned().ok_or(())?;
     if !matches!(&peer, Peer::Channel(c) if c.raw.id == a.channel) { return Err(()); }
     a.current()?;
-    let mut history = client.iter_messages(&peer).limit(1);
     let latest = match &a.job {
-        Job::Copy { .. } => history.next().await.map_err(|_| ())?,
+        Job::Copy { .. } => {
+            if !crate::drive_live_probe::pristine(&client, &peer, a.owner).await? {
+                return Err(());
+            }
+            None
+        }
         Job::Restore { message, .. } => {
             let mut found = client.get_messages_by_id(&peer, &[*message]).await.map_err(|_| ())?;
             if found.len() != 1 { return Err(()); }
@@ -386,10 +386,9 @@ pub(crate) fn other_sender() -> Result<Option<tokio::sync::RwLockReadGuard<'stat
     ACCESS.try_read().map(Some).map_err(|_| "V01 reserved".into())
 }
 
-async fn run(app: tauri::AppHandle, approval: Approval) -> Result<(), ()> {
+async fn run(app: tauri::AppHandle, a: Arc<Approval>) -> Result<(), ()> {
     if cfg!(any(debug_assertions, feature = "native-e2e")) || active() { return Err(()); }
     let _exclusive = ACCESS.try_write().map_err(|_| ())?;
-    let a = Arc::new(approval);
     a.current()?;
     let profile = app.path().app_local_data_dir().map_err(|_| ())?;
     let _profile_lock = freeze(&profile, true)?;
@@ -510,7 +509,7 @@ async fn run(app: tauri::AppHandle, approval: Approval) -> Result<(), ()> {
                     || job.owner_id != Some(a.owner.to_string())
                     || job.download_outcome != Some(DownloadOutcome::Saved)
                     || job.save_path.as_deref() != Some(target.as_str())
-                    || !queue.v01_idle().await.map_err(|_| ())? { return Err(()); }
+                    || !queue.v01_quiescent_history(a.owner).await.map_err(|_| ())? { return Err(()); }
                 a.current()?;
                 let output = freeze(&path, false)?;
                 let f = output.last().ok_or(())?;

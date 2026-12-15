@@ -1,5 +1,6 @@
 """Bounded metadata MCP on the existing Windows drive. No shell or user paths."""
 import os
+import re
 import sys
 from pathlib import Path
 
@@ -8,11 +9,13 @@ if not (os.name == "nt" and sys.flags.isolated and sys.flags.dont_write_bytecode
     raise SystemExit(2)
 sys.path.append(str(Path(__file__).parent))
 from videos_stdio import serve
-from live_catalog import Catalog
+from live_catalog import CATEGORIES, Catalog
 from video_batch import batch
 from native_link import probe
 
 FOLDER = {"folder": dict(type="string", enum=[f"{n:02}" for n in range(1, 14)])}
+SEARCH = dict(FOLDER, category=dict(type="string", enum=list(CATEGORIES)))
+REFERENCE = {"ref": dict(type="string", pattern="^[a-f0-9]{32}$", maxLength=32)}
 
 
 class Live:
@@ -22,6 +25,12 @@ class Live:
         self.actions = {
             "td_live_folders": ("Carpetas visibles en el montaje local", {}, self.view.folders),
             "td_live_files": ("Metadatos visibles con referencias de sesión", FOLDER, self.view.files),
+            "td_live_search": ("Filtrar una carpeta por clase estimada de extensión", SEARCH,
+                               self.view.search),
+            "td_live_metadata": ("Revalidar una ficha de esta sesión sin abrir contenido", REFERENCE,
+                                 self.view.metadata),
+            "td_organize_preview": ("Sugerir secciones por clase sin identificar ni mover objetos",
+                                    FOLDER, self.view.organize),
             "td_live_analysis": ("Clases y coincidencias de tamaño, sin leer contenido", FOLDER,
                                  self.view.analyze),
             "td_live_scope": ("Consulta nativa privada, solo en binario habilitado", {},
@@ -46,8 +55,17 @@ class Live:
         if type(name) is not str or name not in self.actions or type(args) is not dict:
             raise ValueError
         _, schema, action = self.actions[name]
-        if set(args) != set(schema) or any(args[k] not in schema[k]["enum"] for k in args):
+        if set(args) != set(schema):
             raise ValueError
+        for key, rule in schema.items():
+            value = args[key]
+            if type(value) is not str:
+                raise ValueError
+            if "enum" in rule:
+                if value not in rule["enum"]:
+                    raise ValueError
+            elif len(value) > rule["maxLength"] or not re.fullmatch(rule["pattern"], value):
+                raise ValueError
         try:
             data = action(**args)
             return dict(data, role=self.role, can_send=False, can_remove=False)
